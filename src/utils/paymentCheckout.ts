@@ -50,13 +50,14 @@ export interface CustomerProfileHint {
   email?: string;
   ddd?: string;
   phone?: string;
-  cep?: string;
-  street?: string;
-  streetNumber?: string;
-  complement?: string;
-  neighborhood?: string;
-  city?: string;
-  state?: string;
+}
+
+export interface WithdrawalRecordSummary {
+  protocolCode: string | null;
+  status: string;
+  requestedAt: string | null;
+  processedAt: string | null;
+  refundProviderStatus: string | null;
 }
 
 export interface CoursePaymentSummary {
@@ -73,6 +74,11 @@ export interface CoursePaymentSummary {
   latestOrderId: string | null;
   latestOrderStatus: string | null;
   latestPayment: AsaasChargeResponsePayment | null;
+  latestWithdrawal?: WithdrawalRecordSummary | null;
+  launchLock?: {
+    locked: boolean;
+    blockers: string[];
+  } | null;
   customerProfile?: CustomerProfileHint | null;
 }
 
@@ -90,13 +96,6 @@ export interface CheckoutCustomerPayload {
   email: string;
   cpfCnpj: string;
   mobilePhone?: string;
-  postalCode?: string;
-  address?: string;
-  addressNumber?: string;
-  complement?: string;
-  province?: string;
-  city?: string;
-  state?: string;
 }
 
 export interface RequestAsaasChargeInput {
@@ -109,6 +108,7 @@ export interface RequestAsaasChargeInput {
   externalReference?: string;
   couponCode?: string;
   idempotencyKey?: string;
+  cardHolderName?: string;
 }
 
 export interface RequestAsaasChargeOutcome {
@@ -117,10 +117,11 @@ export interface RequestAsaasChargeOutcome {
   reason?: 'already_processing' | 'unconfigured' | 'unauthenticated' | 'api_error' | 'network_error';
   errorCode?: string;
   error?: string;
-  payment?: AsaasChargeResponsePayment;
+  payment?: AsaasChargeResponsePayment | null;
   orderId?: string | null;
-  freeEnrollmentByCoupon?: boolean;
   capabilities?: AsaasCapabilities;
+  freeEnrollmentByCoupon?: boolean;
+  idempotentReuse?: boolean;
 }
 
 export interface CheckoutDeps {
@@ -176,6 +177,8 @@ export function createDefaultCoursePaymentSummary(
     latestOrderId: null,
     latestOrderStatus: null,
     latestPayment: null,
+    latestWithdrawal: null,
+    launchLock: null,
     customerProfile: null,
   };
 }
@@ -371,6 +374,8 @@ export async function fetchCoursePaymentSummary(
       latestOrderId: data?.latestOrderId ?? null,
       latestOrderStatus: data?.latestOrderStatus ?? null,
       latestPayment: data?.latestPayment ?? null,
+      latestWithdrawal: data?.latestWithdrawal ?? null,
+      launchLock: data?.launchLock ?? null,
       customerProfile: data?.customerProfile ?? null,
     };
   } catch {
@@ -387,6 +392,7 @@ export async function fetchOrderPaymentStatus(
   orderStatus?: string;
   isEnrolled?: boolean;
   payment?: AsaasChargeResponsePayment | null;
+  withdrawal?: WithdrawalRecordSummary | null;
   error?: string;
 }> {
   if (!orderId) {
@@ -413,6 +419,7 @@ export async function fetchOrderPaymentStatus(
       orderStatus?: string;
       isEnrolled?: boolean;
       payment?: AsaasChargeResponsePayment | null;
+      withdrawal?: WithdrawalRecordSummary | null;
       error?: string;
     };
     if (!res.ok || !data?.ok) {
@@ -423,6 +430,7 @@ export async function fetchOrderPaymentStatus(
       orderStatus: data.orderStatus,
       isEnrolled: Boolean(data.isEnrolled),
       payment: data.payment ?? null,
+      withdrawal: data.withdrawal ?? null,
       uiStatus: mapAsaasStatusToUiStatus(data.payment?.status, data.orderStatus, data.isEnrolled),
     };
   } catch (err: unknown) {
@@ -493,9 +501,10 @@ export async function requestAsaasChargeCheckout(
         ...(typeof input.value === 'number' && Number.isFinite(input.value) ? { value: input.value } : {}),
         description: `FerveC Gastronomia — ${input.courseTitle}`,
         ...(input.externalReference ? { externalReference: input.externalReference } : {}),
-        ...(input.customer ? { customer: input.customer } : {}),
         ...(input.couponCode ? { couponCode: input.couponCode } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+        ...(input.cardHolderName ? { cardHolderName: input.cardHolderName } : {}),
+        ...(input.customer ? { customer: input.customer } : {}),
       }),
     });
 
@@ -506,9 +515,10 @@ export async function requestAsaasChargeCheckout(
       error?: string;
       errors?: Array<{ field?: string; message?: string }>;
       orderId?: string | null;
-      freeEnrollmentByCoupon?: boolean;
       capabilities?: AsaasCapabilities;
       payment?: AsaasChargeResponsePayment | null;
+      freeEnrollmentByCoupon?: boolean;
+      idempotentReuse?: boolean;
     };
 
     if (!response.ok || !data?.ok || (!data?.payment && !data?.freeEnrollmentByCoupon)) {
@@ -535,10 +545,11 @@ export async function requestAsaasChargeCheckout(
     return {
       ok: true,
       environment: data.environment,
-      ...(data.payment ? { payment: data.payment } : {}),
+      payment: data.payment ?? null,
       orderId: data.orderId ?? data.payment?.orderId ?? null,
-      ...(data.freeEnrollmentByCoupon ? { freeEnrollmentByCoupon: true } : {}),
       capabilities: data.capabilities,
+      freeEnrollmentByCoupon: Boolean(data.freeEnrollmentByCoupon),
+      idempotentReuse: Boolean(data.idempotentReuse),
     };
   } catch (err: unknown) {
     const msg =
@@ -560,68 +571,3 @@ export async function requestAsaasChargeCheckout(
     emit();
   }
 }
-
-export async function validatePaymentCouponOnServer(
-  code: string,
-  courseSlug = 'massas-italianas',
-  deps?: CheckoutDeps
-): Promise<{
-  ok: boolean;
-  code?: string;
-  discountPercent?: number;
-  discountCents?: number;
-  totalCents?: number;
-  isFree?: boolean;
-  error?: string;
-}> {
-  const cleanCode = String(code || '').replace(/\D+/g, '').slice(0, 6);
-  if (cleanCode.length !== 6) {
-    return { ok: false, error: 'Informe um código de cupom válido de 6 dígitos.' };
-  }
-
-  try {
-    const getToken = deps?.getAccessToken ?? defaultGetAccessToken;
-    const accessToken = await getToken().catch(() => null);
-    if (!accessToken) {
-      return { ok: false, error: 'Entre na sua conta para validar um cupom.' };
-    }
-
-    const fetchImpl = deps?.fetchFn ?? fetch;
-    const res = await fetchImpl('/api/coupons/validate', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-        'x-fervec-session-id': getOrCreateClientSessionId(),
-      },
-      body: JSON.stringify({ code: cleanCode, courseSlug }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      code?: string;
-      discountPercent?: number;
-      discountCents?: number;
-      totalCents?: number;
-      isFree?: boolean;
-      error?: string;
-    };
-    if (!res.ok || !data?.ok) {
-      return { ok: false, error: data?.error || 'Cupom inválido ou indisponível.' };
-    }
-    return {
-      ok: true,
-      code: data.code || cleanCode,
-      discountPercent: Number(data.discountPercent || 0),
-      discountCents: Number(data.discountCents || 0),
-      totalCents: Number(data.totalCents || 0),
-      isFree: Boolean(data.isFree),
-    };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Erro ao validar cupom no servidor.',
-    };
-  }
-}
-

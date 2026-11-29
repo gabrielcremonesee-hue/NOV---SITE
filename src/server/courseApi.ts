@@ -16,11 +16,7 @@ import {
   getProtectedCourseContent,
   getSanitizedAssessmentQuestions,
 } from './courseContentService.ts';
-import {
-  getServerSupabaseEnv,
-  getServiceRoleSupabaseClient,
-  resolveAuthenticatedSupabaseUser,
-} from '../utils/supabase/server.ts';
+import { getServerSupabaseEnv, resolveAuthenticatedSupabaseUser } from '../utils/supabase/server.ts';
 import {
   OFFICIAL_ADMIN_AGE,
   OFFICIAL_ADMIN_BIRTH_DATE,
@@ -45,8 +41,15 @@ const CERTIFICATES_STORAGE_BUCKET = 'certificates';
 const inFlightCertificateIssues = new Map<string, Promise<{ certificate: CertificateRow | null; alreadyIssued: boolean; error?: string }>>();
 const inFlightWithdrawals = new Set<string>();
 
-function getAdminOrUserClient(fallbackClient: SupabaseClient): SupabaseClient {
-  return getServiceRoleSupabaseClient() ?? fallbackClient;
+function getServiceSupabaseClient(): SupabaseClient | null {
+  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const serviceKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
+  ).trim();
+  if (!url || !serviceKey) return null;
+  return createSupabaseJsClient(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 }
 
 const MODULE_LIMITS: Record<string, { steps: number; mise: number }> = {
@@ -102,14 +105,6 @@ interface ProfileRow {
   email: string;
   ddd?: string | null;
   phone?: string | null;
-  postal_code?: string | null;
-  street?: string | null;
-  street_number?: string | null;
-  complement?: string | null;
-  neighborhood?: string | null;
-  city?: string | null;
-  state?: string | null;
-  full_address?: string | null;
   whatsapp_opt_in?: boolean | null;
   email_opt_in?: boolean | null;
 }
@@ -169,10 +164,6 @@ function isMissingVersioningColumnError(err: { code?: string; message?: string }
     msg.includes('question_snapshots') ||
     msg.includes('protocol_code') ||
     msg.includes('refund_provider_') ||
-    msg.includes('postal_code') ||
-    msg.includes('street') ||
-    msg.includes('neighborhood') ||
-    msg.includes('full_address') ||
     msg.includes('schema cache')
   );
 }
@@ -311,24 +302,13 @@ async function ensureUserProfileRow(
   const email = (user.email || '').trim().toLowerCase();
   const isOfficialPrimaryAdmin = email === OFFICIAL_PRIMARY_ADMIN_EMAIL;
 
-  let { data: existing, error: existingErr } = await supabase
+  const { data: existing } = await supabase
     .from('profiles')
     .select(
-      'id, full_name, cpf_masked, cpf_hash, birth_date, age, email, ddd, phone, postal_code, street, street_number, complement, neighborhood, city, state, full_address, whatsapp_opt_in, email_opt_in'
+      'id, full_name, cpf_masked, cpf_hash, birth_date, age, email, ddd, phone, whatsapp_opt_in, email_opt_in'
     )
     .eq('id', user.id)
     .maybeSingle();
-
-  if (existingErr && isMissingVersioningColumnError(existingErr)) {
-    const legacy = await supabase
-      .from('profiles')
-      .select(
-        'id, full_name, cpf_masked, cpf_hash, birth_date, age, email, ddd, phone, whatsapp_opt_in, email_opt_in'
-      )
-      .eq('id', user.id)
-      .maybeSingle();
-    existing = legacy.data as typeof existing;
-  }
 
   if (existing) {
     const existingRow = existing as ProfileRow;
@@ -363,27 +343,12 @@ async function ensureUserProfileRow(
       isOfficialPrimaryAdmin &&
       (existingRow.email || '').trim().toLowerCase() !== OFFICIAL_PRIMARY_ADMIN_EMAIL;
 
-    const metaPostalCode = typeof meta.postal_code === 'string' ? meta.postal_code.trim() : '';
-    const metaStreet = typeof meta.street === 'string' ? meta.street.trim() : '';
-    const metaStreetNumber = typeof meta.street_number === 'string' ? meta.street_number.trim() : '';
-    const metaComplement = typeof meta.complement === 'string' ? meta.complement.trim() : '';
-    const metaNeighborhood = typeof meta.neighborhood === 'string' ? meta.neighborhood.trim() : '';
-    const metaCity = typeof meta.city === 'string' ? meta.city.trim() : '';
-    const metaState = typeof meta.state === 'string' ? meta.state.trim().toUpperCase() : '';
-    const metaFullAddress = typeof meta.full_address === 'string' ? meta.full_address.trim() : '';
-
-    const needsAddressBackfill =
-      (!existingRow.postal_code && Boolean(metaPostalCode)) ||
-      (!existingRow.street && Boolean(metaStreet)) ||
-      (!existingRow.city && Boolean(metaCity));
-
     if (
       needsCpfBackfill ||
       needsHashBackfill ||
       needsAdminBirthDateBackfill ||
       needsAdminAgeBackfill ||
-      needsAdminEmailBackfill ||
-      needsAddressBackfill
+      needsAdminEmailBackfill
     ) {
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
       if (needsCpfBackfill) {
@@ -406,55 +371,7 @@ async function ensureUserProfileRow(
         patch.email = OFFICIAL_PRIMARY_ADMIN_EMAIL;
         existingRow.email = OFFICIAL_PRIMARY_ADMIN_EMAIL;
       }
-      if (needsAddressBackfill) {
-        if (!existingRow.postal_code && metaPostalCode) {
-          patch.postal_code = metaPostalCode;
-          existingRow.postal_code = metaPostalCode;
-        }
-        if (!existingRow.street && metaStreet) {
-          patch.street = metaStreet;
-          existingRow.street = metaStreet;
-        }
-        if (!existingRow.street_number && metaStreetNumber) {
-          patch.street_number = metaStreetNumber;
-          existingRow.street_number = metaStreetNumber;
-        }
-        if (!existingRow.complement && metaComplement) {
-          patch.complement = metaComplement;
-          existingRow.complement = metaComplement;
-        }
-        if (!existingRow.neighborhood && metaNeighborhood) {
-          patch.neighborhood = metaNeighborhood;
-          existingRow.neighborhood = metaNeighborhood;
-        }
-        if (!existingRow.city && metaCity) {
-          patch.city = metaCity;
-          existingRow.city = metaCity;
-        }
-        if (!existingRow.state && metaState) {
-          patch.state = metaState;
-          existingRow.state = metaState;
-        }
-        if (!existingRow.full_address && metaFullAddress) {
-          patch.full_address = metaFullAddress;
-          existingRow.full_address = metaFullAddress;
-        }
-      }
-      const updateRes = await supabase.from('profiles').update(patch).eq('id', user.id);
-      if (updateRes.error && isMissingVersioningColumnError(updateRes.error)) {
-        const corePatch = { ...patch };
-        delete corePatch.postal_code;
-        delete corePatch.street;
-        delete corePatch.street_number;
-        delete corePatch.complement;
-        delete corePatch.neighborhood;
-        delete corePatch.city;
-        delete corePatch.state;
-        delete corePatch.full_address;
-        if (Object.keys(corePatch).length > 1) {
-          await supabase.from('profiles').update(corePatch).eq('id', user.id);
-        }
-      }
+      await supabase.from('profiles').update(patch).eq('id', user.id);
     }
 
     return { profile: existingRow, existedInDb: true };
@@ -476,7 +393,7 @@ async function ensureUserProfileRow(
         : null;
   const age = isOfficialPrimaryAdmin ? OFFICIAL_ADMIN_AGE : validMetaAge;
 
-  const basePayload = {
+  const payload = {
     id: user.id,
     full_name: fullName,
     cpf_masked: isOfficialPrimaryAdmin
@@ -501,40 +418,15 @@ async function ensureUserProfileRow(
     updated_at: new Date().toISOString(),
   };
 
-  const fullPayload = {
-    ...basePayload,
-    postal_code: typeof meta.postal_code === 'string' && meta.postal_code.trim() ? meta.postal_code.trim() : null,
-    street: typeof meta.street === 'string' && meta.street.trim() ? meta.street.trim() : null,
-    street_number:
-      typeof meta.street_number === 'string' && meta.street_number.trim() ? meta.street_number.trim() : null,
-    complement: typeof meta.complement === 'string' && meta.complement.trim() ? meta.complement.trim() : null,
-    neighborhood:
-      typeof meta.neighborhood === 'string' && meta.neighborhood.trim() ? meta.neighborhood.trim() : null,
-    city: typeof meta.city === 'string' && meta.city.trim() ? meta.city.trim() : null,
-    state: typeof meta.state === 'string' && meta.state.trim() ? meta.state.trim().toUpperCase() : null,
-    full_address: typeof meta.full_address === 'string' && meta.full_address.trim() ? meta.full_address.trim() : null,
-  };
-
-  let { data: inserted, error: insertErr } = await supabase
+  const { data: inserted } = await supabase
     .from('profiles')
-    .upsert(fullPayload, { onConflict: 'id' })
+    .upsert(payload, { onConflict: 'id' })
     .select(
-      'id, full_name, cpf_masked, cpf_hash, birth_date, age, email, ddd, phone, postal_code, street, street_number, complement, neighborhood, city, state, full_address, whatsapp_opt_in, email_opt_in'
+      'id, full_name, cpf_masked, cpf_hash, birth_date, age, email, ddd, phone, whatsapp_opt_in, email_opt_in'
     )
     .single();
 
-  if (insertErr && isMissingVersioningColumnError(insertErr)) {
-    const legacyInsert = await supabase
-      .from('profiles')
-      .upsert(basePayload, { onConflict: 'id' })
-      .select(
-        'id, full_name, cpf_masked, cpf_hash, birth_date, age, email, ddd, phone, whatsapp_opt_in, email_opt_in'
-      )
-      .single();
-    inserted = legacyInsert.data as typeof inserted;
-  }
-
-  return { profile: (inserted || fullPayload) as ProfileRow, existedInDb: false };
+  return { profile: (inserted || payload) as ProfileRow, existedInDb: false };
 }
 
 function isEnrollmentActive(enrollment: EnrollmentRow | null, isDevAdmin = false): boolean {
@@ -550,8 +442,7 @@ async function checkOrProvisionCommercialEnrollment(
   courseId: string,
   isDevAdmin = false
 ): Promise<EnrollmentRow | null> {
-  const dbClient = getAdminOrUserClient(supabase);
-  const { data: existing } = await dbClient
+  const { data: existing } = await supabase
     .from('student_enrollments')
     .select('id, user_id, course_id, status, last_module_key, enrolled_at, completed_at, updated_at')
     .eq('user_id', userId)
@@ -560,7 +451,7 @@ async function checkOrProvisionCommercialEnrollment(
     .limit(1)
     .maybeSingle();
 
-  const { data: paidOrder } = await dbClient
+  const { data: paidOrder } = await supabase
     .from('orders')
     .select('id, status')
     .eq('user_id', userId)
@@ -574,7 +465,7 @@ async function checkOrProvisionCommercialEnrollment(
   if (existing) {
     const existingRow = existing as EnrollmentRow;
     if (existingRow.status === 'canceled' && hasCommercialRight) {
-      const { data: reactivated } = await dbClient
+      const { data: reactivated } = await supabase
         .from('student_enrollments')
         .update({ status: 'in_progress', updated_at: new Date().toISOString() })
         .eq('id', existingRow.id)
@@ -590,7 +481,7 @@ async function checkOrProvisionCommercialEnrollment(
     return null;
   }
 
-  const { data: inserted } = await dbClient
+  const { data: inserted } = await supabase
     .from('student_enrollments')
     .insert({
       user_id: userId,
@@ -604,75 +495,62 @@ async function checkOrProvisionCommercialEnrollment(
   return (inserted as EnrollmentRow) || null;
 }
 
-const DUMMY_SESSION_IDS = new Set(['server-session', 'browser-session', 'guest', 'undefined', 'null']);
-
-async function enforceClaimedSession(
+export async function enforceClaimedSession(
   req: Request,
   res: Response,
   supabase: SupabaseClient,
   userId: string
 ): Promise<boolean> {
   const rawSid = req.headers['x-fervec-session-id'];
-  const presented = typeof rawSid === 'string' ? rawSid.trim() : '';
-  const parsed = singleSessionManager.extractRawSessionId(userId, presented);
+  const presentedToken = typeof rawSid === 'string' ? rawSid.trim() : '';
 
-  if (!parsed.ok || DUMMY_SESSION_IDS.has(parsed.sessionId.toLowerCase())) {
-    const code = parsed.errorCode || 'SESSION_REQUIRED';
-    const message =
-      code === 'SESSION_EXPIRED'
-        ? 'Sua sessão expirou por segurança. Faça login novamente para continuar.'
-        : code === 'INVALID_SIGNATURE'
-          ? 'Token de sessão inválido. Faça login novamente para continuar.'
-          : 'Identificador de sessão ativa obrigatório. Faça login novamente para continuar.';
-    res.status(401).json({ ok: false, code, error: message });
-    return false;
-  }
-
-  const sessionId = parsed.sessionId;
-
-  // Verifica primeiro a tabela user_active_sessions no banco para resistir a cold-start / múltiplas instâncias
+  let dbSessionId: string | null = null;
+  let dbExpiresAt: string | null = null;
+  let dbUnavailable = false;
   try {
-    const dbClient = getAdminOrUserClient(supabase);
-    const { data, error } = await dbClient
+    const { data, error } = await supabase
       .from('user_active_sessions')
       .select('session_id, expires_at')
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (!error && data && typeof data.session_id === 'string') {
-      if (data.session_id !== sessionId) {
-        singleSessionManager.claimSession(userId, data.session_id);
-        res.status(409).json({
-          ok: false,
-          code: 'SESSION_REPLACED_OTHER_DEVICE',
-          error: 'Sua sessão foi encerrada porque a conta entrou em outro dispositivo ou navegador.',
-        });
-        return false;
+    if (error) {
+      if (error.code === '42P01' || error.code === 'PGRST205' || isMissingVersioningColumnError(error)) {
+        const legacyRes = await supabase
+          .from('user_active_sessions')
+          .select('session_id')
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (!legacyRes.error && legacyRes.data && typeof legacyRes.data.session_id === 'string') {
+          dbSessionId = legacyRes.data.session_id;
+        } else {
+          dbUnavailable = true;
+        }
+      } else {
+        dbUnavailable = true;
       }
-      if (typeof data.expires_at === 'string' && Date.parse(data.expires_at) <= Date.now()) {
-        singleSessionManager.clearSession(userId, sessionId);
-        res.status(401).json({
-          ok: false,
-          code: 'SESSION_EXPIRED',
-          error: 'Sua sessão expirou por segurança. Faça login novamente para continuar.',
-        });
-        return false;
-      }
+    } else if (data && typeof data.session_id === 'string') {
+      dbSessionId = data.session_id;
+      dbExpiresAt = typeof data.expires_at === 'string' ? data.expires_at : null;
     }
   } catch {
-    // Tabela opcional em bancos antigos/mocks sem user_active_sessions
+    dbUnavailable = true;
   }
 
-  const memCheck = singleSessionManager.verifyOrBindSession(userId, presented);
-  if (!memCheck.ok) {
-    const isUnauthorized =
-      memCheck.code === 'SESSION_REQUIRED' ||
-      memCheck.code === 'SESSION_EXPIRED' ||
-      memCheck.code === 'INVALID_SIGNATURE';
-    res.status(isUnauthorized ? 401 : 409).json({
+  const check = singleSessionManager.verifySession(userId, presentedToken, {
+    dbSessionId,
+    dbExpiresAt,
+    dbUnavailable,
+  });
+
+  if (!check.ok) {
+    const statusCode = check.code === 'SESSION_SUPERSEDED' ? 409 : 401;
+    const responseCode =
+      check.code === 'SESSION_SUPERSEDED' ? 'SESSION_REPLACED_OTHER_DEVICE' : check.code;
+    res.status(statusCode).json({
       ok: false,
-      code: memCheck.code === 'SESSION_SUPERSEDED' ? 'SESSION_REPLACED_OTHER_DEVICE' : memCheck.code,
-      error: memCheck.message,
+      code: responseCode,
+      error: check.message,
     });
     return false;
   }
@@ -717,7 +595,7 @@ async function getPassingExamAttempts(
 }
 
 async function hasVerifiedCourseCompletion(
-  _supabase: SupabaseClient,
+  supabase: SupabaseClient,
   params: {
     userId: string;
     courseId: string;
@@ -726,25 +604,36 @@ async function hasVerifiedCourseCompletion(
     progressRows?: ModuleProgressRow[];
   }
 ): Promise<{ completed: boolean; effectiveCompletedAt: string | null }> {
-  const verifiedPassingExam = params.passingExams.find(
-    (att) =>
-      att.attempt_type === 'exam' &&
-      att.passed === true &&
-      (typeof att.score !== 'number' || att.score >= PASSING_SCORE_PERCENT)
-  );
-  if (verifiedPassingExam) {
+  if (params.passingExams.length > 0) {
     return {
       completed: true,
       effectiveCompletedAt:
-        params.enrollment?.completed_at || verifiedPassingExam.attempted_at || null,
+        params.enrollment?.completed_at || params.passingExams[0]?.attempted_at || null,
     };
   }
 
-  // Only authoritative service-role-managed enrollment completion counts without a live exam row
-  if (params.enrollment?.status === 'completed') {
+  if (params.enrollment?.status === 'completed' || Boolean(params.enrollment?.completed_at)) {
     return {
       completed: true,
-      effectiveCompletedAt: params.enrollment.completed_at || params.enrollment.updated_at || null,
+      effectiveCompletedAt: params.enrollment?.completed_at || params.enrollment?.updated_at || null,
+    };
+  }
+
+  let rows = params.progressRows;
+  if (!rows) {
+    const { data } = await supabase
+      .from('module_progress')
+      .select('id, exam_status, updated_at')
+      .eq('user_id', params.userId)
+      .eq('course_id', params.courseId);
+    rows = (data || []) as ModuleProgressRow[];
+  }
+
+  const passedModule = rows.find((m) => m.exam_status === 'passed');
+  if (passedModule) {
+    return {
+      completed: true,
+      effectiveCompletedAt: passedModule.updated_at || null,
     };
   }
 
@@ -759,8 +648,7 @@ async function tryUploadCertificatePdfToStorage(
     pdfBytes: Uint8Array;
   }
 ): Promise<string | null> {
-  const storageClient = getAdminOrUserClient(supabase);
-  const storage = (storageClient as unknown as { storage?: SupabaseClient['storage'] }).storage;
+  const storage = (supabase as unknown as { storage?: SupabaseClient['storage'] }).storage;
   if (!storage || typeof storage.from !== 'function') return null;
 
   const objectPath = `${params.userId}/${params.certificateCode}.pdf`;
@@ -797,19 +685,19 @@ async function idempotentIssueCertificate(
       : result;
   }
 
-  const writer = getAdminOrUserClient(supabase);
   const runIssue = async (): Promise<{
     certificate: CertificateRow | null;
     alreadyIssued: boolean;
     error?: string;
   }> => {
-    const existing = await findExistingCertificate(writer, params.userId, params.course.id);
+    const existing = await findExistingCertificate(supabase, params.userId, params.course.id);
     if (existing) {
       return { certificate: existing, alreadyIssued: true };
     }
 
+    const dbWriter = getServiceSupabaseClient() ?? supabase;
     const code = generateCertificateCode();
-    const { data: inserted, error } = await writer
+    const { data: inserted, error } = await dbWriter
       .from('certificates')
       .insert({
         user_id: params.userId,
@@ -827,7 +715,7 @@ async function idempotentIssueCertificate(
 
     if (error || !inserted) {
       // Re-check in case a concurrent request inserted first (e.g. unique index violation 23505)
-      const retryExisting = await findExistingCertificate(writer, params.userId, params.course.id);
+      const retryExisting = await findExistingCertificate(supabase, params.userId, params.course.id);
       if (retryExisting) {
         return { certificate: retryExisting, alreadyIssued: true };
       }
@@ -871,7 +759,7 @@ async function listEnrichedUserCertificates(
     coursesById?: Map<string, CourseRow & { estimatedMinutes: number; workloadLabel: string }>;
   }
 ): Promise<EnrichedCertificateRecord[]> {
-  const [{ data: certsData }, coursesBundle, enrollmentsRes, passingAttemptsRes] = await Promise.all([
+  const [{ data: certsData }, coursesBundle, enrollmentsRes, passingAttemptsRes, moduleProgRes] = await Promise.all([
     supabase
       .from('certificates')
       .select(
@@ -888,11 +776,16 @@ async function listEnrichedUserCertificates(
       .eq('user_id', params.userId),
     supabase
       .from('assessment_attempts')
-      .select('id, course_id, attempt_type, score, passed, attempted_at')
+      .select('id, course_id, attempt_type, passed, attempted_at')
       .eq('user_id', params.userId)
       .eq('attempt_type', 'exam')
       .eq('passed', true)
       .order('attempted_at', { ascending: true }),
+    supabase
+      .from('module_progress')
+      .select('course_id, exam_status, updated_at')
+      .eq('user_id', params.userId)
+      .eq('exam_status', 'passed'),
   ]);
 
   const rawCerts = (certsData || []) as CertificateRow[];
@@ -905,11 +798,15 @@ async function listEnrichedUserCertificates(
 
   const earliestPassByCourse = new Map<string, string>();
   for (const att of (passingAttemptsRes.data || []) as AssessmentAttemptRow[]) {
-    if (
-      (typeof att.score !== 'number' || att.score >= PASSING_SCORE_PERCENT) &&
-      !earliestPassByCourse.has(att.course_id)
-    ) {
+    if (!earliestPassByCourse.has(att.course_id)) {
       earliestPassByCourse.set(att.course_id, att.attempted_at);
+    }
+  }
+
+  const passedModuleByCourse = new Map<string, string>();
+  for (const mp of (moduleProgRes.data || []) as Array<{ course_id: string; exam_status: string; updated_at?: string }>) {
+    if (mp.exam_status === 'passed' && !passedModuleByCourse.has(mp.course_id)) {
+      passedModuleByCourse.set(mp.course_id, mp.updated_at || '');
     }
   }
 
@@ -918,13 +815,18 @@ async function listEnrichedUserCertificates(
     const courseMeta = coursesBundle.byId.get(cert.course_id);
     const enr = enrollmentsByCourse.get(cert.course_id);
     const passIso = earliestPassByCourse.get(cert.course_id);
-    const isCompletedInDb = Boolean(passIso) || enr?.status === 'completed';
+    const modPassIso = passedModuleByCourse.get(cert.course_id);
+    const isCompletedInDb =
+      Boolean(passIso) ||
+      enr?.status === 'completed' ||
+      Boolean(enr?.completed_at) ||
+      passedModuleByCourse.has(cert.course_id);
 
     if (!params.canBypassExamForCertificates && !isCompletedInDb) {
       continue;
     }
 
-    const completionIso = enr?.completed_at || passIso || cert.issued_at;
+    const completionIso = enr?.completed_at || passIso || modPassIso || cert.issued_at;
     const workloadMinutes = courseMeta?.estimatedMinutes ?? 240;
     const workloadLabel = courseMeta?.workloadLabel ?? '4 horas';
     const studentName = params.profile.full_name || cert.student_name_snapshot;
@@ -953,22 +855,10 @@ export function registerCourseApiRoutes(
   deps?: {
     resolveAuth?: typeof resolveAuthenticatedSupabaseUser;
     runAsaasAudit?: typeof runAsaasConnectionAudit;
-    getPublicOrServiceClient?: () => SupabaseClient | null;
   }
 ): void {
   const resolveAuth = deps?.resolveAuth ?? resolveAuthenticatedSupabaseUser;
   const runAsaasAudit = deps?.runAsaasAudit ?? runAsaasConnectionAudit;
-  const resolveVerifyClient =
-    deps?.getPublicOrServiceClient ??
-    (() => {
-      const serviceClient = getServiceRoleSupabaseClient();
-      if (serviceClient) return serviceClient;
-      const publicEnv = getServerSupabaseEnv();
-      if (!publicEnv) return null;
-      return createSupabaseJsClient(publicEnv.url, publicEnv.key, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-    });
 
   // Hydrate authenticated student workspace (profile, course, modules, enrollment, progress, attempts, certificate)
   app.get('/api/workspace/state', async (req: Request, res: Response) => {
@@ -1203,10 +1093,9 @@ export function registerCourseApiRoutes(
     const reviewDone = Boolean(body.reviewDone);
     const workFinished = Boolean(body.workFinished);
 
-    const dbWriter = getAdminOrUserClient(supabase);
-    const { data: existingProg, error: readProgErr } = await dbWriter
+    const { data: existingProg, error: readProgErr } = await supabase
       .from('module_progress')
-      .select('id, exam_status, work_finished')
+      .select('id, exam_status')
       .eq('user_id', user.id)
       .eq('course_id', courseCtx.course.id)
       .eq('module_key', moduleKey)
@@ -1218,11 +1107,10 @@ export function registerCourseApiRoutes(
     }
 
     const preservedExamStatus = existingProg?.exam_status || 'intro';
-    const nextWorkFinished = Boolean(existingProg?.work_finished) || workFinished;
     const nowIso = new Date().toISOString();
 
     if (existingProg?.id) {
-      const { error: updateErr } = await dbWriter
+      const { error: updateErr } = await supabase
         .from('module_progress')
         .update({
           current_stage: currentStage,
@@ -1230,7 +1118,7 @@ export function registerCourseApiRoutes(
           mise_checks: cleanMise,
           review_done: reviewDone,
           lesson_finished: lessonFinished,
-          work_finished: nextWorkFinished,
+          work_finished: workFinished,
           exam_status: preservedExamStatus,
           updated_at: nowIso,
         })
@@ -1241,7 +1129,7 @@ export function registerCourseApiRoutes(
         return;
       }
     } else {
-      const { error: insertErr } = await dbWriter.from('module_progress').insert({
+      const { error: insertErr } = await supabase.from('module_progress').insert({
         user_id: user.id,
         course_id: courseCtx.course.id,
         module_key: moduleKey,
@@ -1250,7 +1138,7 @@ export function registerCourseApiRoutes(
         mise_checks: cleanMise,
         review_done: reviewDone,
         lesson_finished: lessonFinished,
-        work_finished: nextWorkFinished,
+        work_finished: workFinished,
         exam_status: 'intro',
         updated_at: nowIso,
       });
@@ -1259,16 +1147,16 @@ export function registerCourseApiRoutes(
         const isUniqueConflict =
           insertErr.code === '23505' || /duplicate key/i.test(insertErr.message || '');
         if (isUniqueConflict) {
-          const { data: racedProg } = await dbWriter
+          const { data: racedProg } = await supabase
             .from('module_progress')
-            .select('id, exam_status, work_finished')
+            .select('id, exam_status')
             .eq('user_id', user.id)
             .eq('course_id', courseCtx.course.id)
             .eq('module_key', moduleKey)
             .maybeSingle();
 
           if (racedProg?.id) {
-            const { error: retryUpdateErr } = await dbWriter
+            const { error: retryUpdateErr } = await supabase
               .from('module_progress')
               .update({
                 current_stage: currentStage,
@@ -1276,7 +1164,7 @@ export function registerCourseApiRoutes(
                 mise_checks: cleanMise,
                 review_done: reviewDone,
                 lesson_finished: lessonFinished,
-                work_finished: Boolean(racedProg.work_finished) || workFinished,
+                work_finished: workFinished,
                 exam_status: racedProg.exam_status || 'intro',
                 updated_at: nowIso,
               })
@@ -1286,7 +1174,7 @@ export function registerCourseApiRoutes(
               // Saved cleanly after resolving concurrent insert
               const lastModRaw = normalizeModuleKeyInput(body.lastModuleKey);
               const lastMod = isValidModuleKey(lastModRaw) ? lastModRaw : moduleKey;
-              await getAdminOrUserClient(supabase)
+              await supabase
                 .from('student_enrollments')
                 .update({ last_module_key: lastMod, updated_at: nowIso })
                 .eq('user_id', user.id)
@@ -1304,7 +1192,7 @@ export function registerCourseApiRoutes(
 
     const lastModRaw = normalizeModuleKeyInput(body.lastModuleKey);
     const lastMod = isValidModuleKey(lastModRaw) ? lastModRaw : moduleKey;
-    await getAdminOrUserClient(supabase)
+    await supabase
       .from('student_enrollments')
       .update({
         last_module_key: lastMod,
@@ -1651,9 +1539,8 @@ export function registerCourseApiRoutes(
 
     let insertedAttempt: AssessmentAttemptRow | null = null;
     let attemptErr: { code?: string; message?: string } | null = null;
-    const dbWriter = getAdminOrUserClient(supabase);
 
-    const versionedInsertRes = await dbWriter
+    const versionedInsertRes = await supabase
       .from('assessment_attempts')
       .insert(versionedAttemptInsert)
       .select(
@@ -1665,7 +1552,7 @@ export function registerCourseApiRoutes(
       versionedInsertRes.error &&
       isMissingVersioningColumnError(versionedInsertRes.error)
     ) {
-      const fallbackInsertRes = await dbWriter
+      const fallbackInsertRes = await supabase
         .from('assessment_attempts')
         .insert(baseAttemptInsert)
         .select('id, user_id, course_id, module_key, attempt_type, score, passed, answers, attempted_at')
@@ -1685,14 +1572,14 @@ export function registerCourseApiRoutes(
     }
 
     if (attemptType === 'work') {
-      await dbWriter
+      await supabase
         .from('module_progress')
         .update({ work_finished: true, updated_at: nowIso })
         .eq('user_id', user.id)
         .eq('course_id', courseCtx.course.id)
         .eq('module_key', moduleKey);
     } else {
-      await dbWriter
+      await supabase
         .from('module_progress')
         .update({
           exam_status: graded.passed ? 'passed' : 'failed',
@@ -1709,7 +1596,7 @@ export function registerCourseApiRoutes(
     if (attemptType === 'exam' && graded.passed) {
       completionIso = enrollment?.completed_at || nowIso;
       if (enrollment) {
-        await getAdminOrUserClient(supabase)
+        await supabase
           .from('student_enrollments')
           .update({
             status: 'completed',
@@ -1975,7 +1862,7 @@ export function registerCourseApiRoutes(
     ) {
       const effectiveCompletedAt =
         completionCheck.effectiveCompletedAt || passingExams[0]?.attempted_at || new Date().toISOString();
-      await getAdminOrUserClient(supabase)
+      await supabase
         .from('student_enrollments')
         .update({
           status: 'completed',
@@ -2054,75 +1941,6 @@ export function registerCourseApiRoutes(
       certificate: enrichedIssued,
       certificates: allCertificates,
     });
-  });
-
-  // Public authenticity check by certificate code (never exposes full/masked CPF, email, address, or user_id)
-  app.get('/api/certificates/verify/:code', async (req: Request, res: Response) => {
-    const code = String(req.params.code || '').trim();
-    if (!code || code.length < 4 || code.length > 64 || !/^[A-Za-z0-9-]+$/.test(code)) {
-      res.status(400).json({
-        ok: false,
-        valid: false,
-        error: 'Código de certificado inválido.',
-      });
-      return;
-    }
-
-    const dbClient = resolveVerifyClient();
-    if (!dbClient) {
-      res.status(503).json({
-        ok: false,
-        valid: false,
-        error: 'Serviço de verificação de certificados indisponível sem configuração do Supabase.',
-      });
-      return;
-    }
-
-    try {
-      const { data: certRow, error } = await dbClient
-        .from('certificates')
-        .select('certificate_code, status, student_name_snapshot, course_title_snapshot, course_id, issued_at')
-        .eq('certificate_code', code)
-        .maybeSingle();
-
-      if (error || !certRow) {
-        res.status(404).json({
-          ok: false,
-          valid: false,
-          error: 'Certificado não encontrado.',
-        });
-        return;
-      }
-
-      const cert = certRow as Pick<
-        CertificateRow,
-        'certificate_code' | 'status' | 'student_name_snapshot' | 'course_title_snapshot' | 'course_id' | 'issued_at'
-      >;
-      const courseCtx = cert.course_id
-        ? await ensureCourseContextById(dbClient, cert.course_id).catch(() => null)
-        : null;
-      const isIssued = String(cert.status || '').toLowerCase() === 'issued';
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        valid: isIssued,
-        certificateCode: cert.certificate_code,
-        status: cert.status,
-        studentName: cert.student_name_snapshot,
-        courseTitle: courseCtx?.course.title || cert.course_title_snapshot,
-        courseSlug: courseCtx?.course.slug || null,
-        workloadLabel: courseCtx?.workloadLabel || '4 horas',
-        issuedAt: cert.issued_at,
-        issuedDate: formatBrDate(cert.issued_at),
-      });
-    } catch {
-      res.status(500).json({
-        ok: false,
-        valid: false,
-        error: 'Erro interno ao consultar a autenticidade do certificado.',
-      });
-    }
   });
 
   // Authenticated, ownership-verified PDF certificate download (blocks non-owners & unapproved non-dev students)
@@ -2286,19 +2104,19 @@ export function registerCourseApiRoutes(
     let latestOrderId: string | null = null;
     let latestOrderStatus: string | null = null;
     let latestPayment: Record<string, unknown> | null = null;
+    let latestWithdrawal: {
+      protocolCode: string | null;
+      status: string;
+      requestedAt: string | null;
+      processedAt: string | null;
+      refundProviderStatus: string | null;
+    } | null = null;
     let customerProfile: {
       hasAsaasCustomerId: boolean;
       fullName: string;
       email: string;
       ddd: string;
       phone: string;
-      cep?: string;
-      street?: string;
-      streetNumber?: string;
-      complement?: string;
-      neighborhood?: string;
-      city?: string;
-      state?: string;
     } | null = null;
 
     if (queryClient) {
@@ -2325,22 +2143,11 @@ export function registerCourseApiRoutes(
       }
 
       if (auth?.user) {
-        let { data: profileRow, error: profileErr } = await queryClient
+        const { data: profileRow } = await queryClient
           .from('profiles')
-          .select(
-            'full_name, email, ddd, phone, asaas_customer_id, postal_code, street, street_number, complement, neighborhood, city, state'
-          )
+          .select('full_name, email, ddd, phone, asaas_customer_id')
           .eq('id', auth.user.id)
           .maybeSingle();
-
-        if (profileErr && isMissingVersioningColumnError(profileErr)) {
-          const legacyProf = await queryClient
-            .from('profiles')
-            .select('full_name, email, ddd, phone, asaas_customer_id')
-            .eq('id', auth.user.id)
-            .maybeSingle();
-          profileRow = legacyProf.data as typeof profileRow;
-        }
 
         const profRec = (profileRow || {}) as Record<string, unknown>;
         const rawCustomerId = typeof profRec.asaas_customer_id === 'string' ? profRec.asaas_customer_id.trim() : '';
@@ -2352,27 +2159,6 @@ export function registerCourseApiRoutes(
             (auth.user.email || '').trim().toLowerCase(),
           ddd: typeof profRec.ddd === 'string' ? profRec.ddd.trim() : '',
           phone: typeof profRec.phone === 'string' ? profRec.phone.trim() : '',
-          ...(typeof profRec.postal_code === 'string' && profRec.postal_code.trim()
-            ? { cep: profRec.postal_code.trim() }
-            : {}),
-          ...(typeof profRec.street === 'string' && profRec.street.trim()
-            ? { street: profRec.street.trim() }
-            : {}),
-          ...(typeof profRec.street_number === 'string' && profRec.street_number.trim()
-            ? { streetNumber: profRec.street_number.trim() }
-            : {}),
-          ...(typeof profRec.complement === 'string' && profRec.complement.trim()
-            ? { complement: profRec.complement.trim() }
-            : {}),
-          ...(typeof profRec.neighborhood === 'string' && profRec.neighborhood.trim()
-            ? { neighborhood: profRec.neighborhood.trim() }
-            : {}),
-          ...(typeof profRec.city === 'string' && profRec.city.trim()
-            ? { city: profRec.city.trim() }
-            : {}),
-          ...(typeof profRec.state === 'string' && profRec.state.trim()
-            ? { state: profRec.state.trim().toUpperCase() }
-            : {}),
         };
       }
 
@@ -2405,14 +2191,36 @@ export function registerCourseApiRoutes(
         if (orderRow) {
           latestOrderId = String(orderRow.id);
           latestOrderStatus = String(orderRow.status || 'pending');
-          const { data: paymentRow } = await queryClient
-            .from('payments')
-            .select('asaas_payment_id, status, billing_type, value_cents, due_date, invoice_url, bank_slip_url')
-            .eq('order_id', orderRow.id)
-            .eq('user_id', auth.user.id)
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
+          const [{ data: paymentRow }, withdrawalRes] = await Promise.all([
+            queryClient
+              .from('payments')
+              .select('asaas_payment_id, status, billing_type, value_cents, due_date, invoice_url, bank_slip_url')
+              .eq('order_id', orderRow.id)
+              .eq('user_id', auth.user.id)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+            queryClient
+              .from('withdrawal_requests')
+              .select('protocol_code, status, requested_at, processed_at, refund_provider_status')
+              .eq('order_id', orderRow.id)
+              .eq('user_id', auth.user.id)
+              .order('requested_at', { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+          ]);
+
+          if (!withdrawalRes.error && withdrawalRes.data) {
+            const wRec = withdrawalRes.data as Record<string, unknown>;
+            latestWithdrawal = {
+              protocolCode: typeof wRec.protocol_code === 'string' ? wRec.protocol_code : null,
+              status: String(wRec.status || 'requested'),
+              requestedAt: typeof wRec.requested_at === 'string' ? wRec.requested_at : null,
+              processedAt: typeof wRec.processed_at === 'string' ? wRec.processed_at : null,
+              refundProviderStatus:
+                typeof wRec.refund_provider_status === 'string' ? wRec.refund_provider_status : null,
+            };
+          }
 
           if (paymentRow) {
             latestPayment = {
@@ -2475,6 +2283,7 @@ export function registerCourseApiRoutes(
       latestOrderId,
       latestOrderStatus,
       latestPayment,
+      latestWithdrawal,
       customerProfile,
     });
   });
@@ -2495,8 +2304,7 @@ export function registerCourseApiRoutes(
 
     const { supabase, user } = auth;
     if (!(await enforceClaimedSession(req, res, supabase, user.id))) return;
-    const dbClient = getAdminOrUserClient(supabase);
-    const { data: orderRow } = await dbClient
+    const { data: orderRow } = await supabase
       .from('orders')
       .select('id, course_id, status, amount_cents, asaas_payment_id, paid_at')
       .eq('id', orderId)
@@ -2508,8 +2316,8 @@ export function registerCourseApiRoutes(
       return;
     }
 
-    const [{ data: paymentRow }, { data: enrollmentRow }, { data: withdrawalRow }] = await Promise.all([
-      dbClient
+    const [{ data: paymentRow }, { data: enrollmentRow }, withdrawalRes] = await Promise.all([
+      supabase
         .from('payments')
         .select('asaas_payment_id, status, billing_type, value_cents, due_date, invoice_url, bank_slip_url')
         .eq('order_id', orderRow.id)
@@ -2517,17 +2325,19 @@ export function registerCourseApiRoutes(
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle(),
-      dbClient
+      supabase
         .from('student_enrollments')
         .select('status')
         .eq('user_id', user.id)
         .eq('course_id', orderRow.course_id)
         .maybeSingle(),
-      dbClient
+      supabase
         .from('withdrawal_requests')
-        .select('status, protocol_code, refund_provider_status, requested_at, processed_at')
+        .select('protocol_code, status, requested_at, processed_at, refund_provider_status')
         .eq('order_id', orderRow.id)
         .eq('user_id', user.id)
+        .order('requested_at', { ascending: false })
+        .limit(1)
         .maybeSingle(),
     ]);
 
@@ -2539,19 +2349,24 @@ export function registerCourseApiRoutes(
       enrStatus === 'completed' ||
       (paidViaOrder && enrStatus === 'in_progress');
 
+    const wRec = !withdrawalRes.error && withdrawalRes.data
+      ? (withdrawalRes.data as Record<string, unknown>)
+      : null;
+
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       orderId: orderRow.id,
       orderStatus: orderRow.status,
       isEnrolled,
-      withdrawal: withdrawalRow
+      withdrawal: wRec
         ? {
-            status: withdrawalRow.status,
-            protocolCode: withdrawalRow.protocol_code ?? null,
-            providerStatus: withdrawalRow.refund_provider_status ?? null,
-            requestedAt: withdrawalRow.requested_at ?? null,
-            processedAt: withdrawalRow.processed_at ?? null,
+            protocolCode: typeof wRec.protocol_code === 'string' ? wRec.protocol_code : null,
+            status: String(wRec.status || 'requested'),
+            requestedAt: typeof wRec.requested_at === 'string' ? wRec.requested_at : null,
+            processedAt: typeof wRec.processed_at === 'string' ? wRec.processed_at : null,
+            refundProviderStatus:
+              typeof wRec.refund_provider_status === 'string' ? wRec.refund_provider_status : null,
           }
         : null,
       payment: paymentRow
@@ -2605,7 +2420,7 @@ export function registerCourseApiRoutes(
     res.json(report);
   });
 
-  // Single-session claim & logout
+  // Single-session claim & logout (signed server tokens fv1.*)
   app.post('/api/session/claim', async (req: Request, res: Response) => {
     const auth = await resolveAuth(req, res);
     if (!auth) {
@@ -2613,50 +2428,78 @@ export function registerCourseApiRoutes(
       return;
     }
     const { supabase, user } = auth;
-    const body = (req.body || {}) as { sessionId?: string; deviceLabel?: string };
+    const body = (req.body || {}) as {
+      sessionId?: string;
+      deviceLabel?: string;
+      preserveIfValid?: boolean;
+    };
     const headerSid =
       typeof req.headers['x-fervec-session-id'] === 'string' ? req.headers['x-fervec-session-id'].trim() : '';
-    const rawCandidate = (typeof body.sessionId === 'string' && body.sessionId.trim()) || headerSid;
-    const parsedCandidate = singleSessionManager.extractRawSessionId(user.id, rawCandidate);
-    const sid =
-      parsedCandidate.ok && !DUMMY_SESSION_IDS.has(parsedCandidate.sessionId.toLowerCase())
-        ? parsedCandidate.sessionId
-        : crypto.randomUUID();
-    const record = singleSessionManager.claimSession(user.id, sid, body.deviceLabel || '');
-    let persisted = false;
-    try {
-      const rpcRes = await supabase.rpc('claim_active_session', {
-        p_session_id: record.sessionId,
-        p_device_hint: body.deviceLabel || null,
-      });
-      persisted = !rpcRes?.error;
-    } catch {
-      // RPC opcional quando SQL migration ainda não foi aplicada
-    }
-    if (!persisted) {
-      const serviceClient = getServiceRoleSupabaseClient();
-      if (serviceClient) {
-        try {
-          await serviceClient.from('user_active_sessions').upsert(
-            {
-              user_id: user.id,
-              session_id: record.sessionId,
-              device_hint: (body.deviceLabel || '').slice(0, 120) || null,
-              updated_at: record.claimedAt,
-              last_seen_at: record.lastSeenAt,
-              expires_at: record.expiresAt,
-            },
-            { onConflict: 'user_id' }
-          );
-        } catch {
-          // ignore fallback error
+    const providedTokenOrId =
+      (typeof body.sessionId === 'string' && body.sessionId.trim()) || headerSid || undefined;
+
+    let dbSession: { sessionId?: string | null; expiresAt?: string | null } | null = null;
+    if (body.preserveIfValid && providedTokenOrId) {
+      try {
+        const { data, error } = await supabase
+          .from('user_active_sessions')
+          .select('session_id, expires_at')
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (!error && data && typeof data.session_id === 'string') {
+          dbSession = {
+            sessionId: data.session_id,
+            expiresAt: typeof data.expires_at === 'string' ? data.expires_at : null,
+          };
+        } else if (error && isMissingVersioningColumnError(error)) {
+          const legacyRes = await supabase
+            .from('user_active_sessions')
+            .select('session_id')
+            .eq('user_id', user.id)
+            .maybeSingle();
+          if (!legacyRes.error && legacyRes.data && typeof legacyRes.data.session_id === 'string') {
+            dbSession = { sessionId: legacyRes.data.session_id };
+          }
         }
+      } catch {
+        // Tabela opcional quando SQL migration ainda não foi aplicada
       }
     }
+
+    const record = singleSessionManager.claimSession(user.id, {
+      providedTokenOrId,
+      deviceLabel: body.deviceLabel || '',
+      preserveIfValid: Boolean(body.preserveIfValid),
+      dbSession,
+    });
+
+    if (!record.preserved) {
+      try {
+        const rpcRes = await supabase.rpc('claim_active_session', {
+          p_session_id: record.sessionId,
+          p_device_hint: body.deviceLabel || null,
+          p_expires_at: record.expiresAt,
+        });
+        if (
+          rpcRes.error &&
+          /function|signature|parameter|p_expires_at/i.test(String(rpcRes.error.message || ''))
+        ) {
+          await supabase.rpc('claim_active_session', {
+            p_session_id: record.sessionId,
+            p_device_hint: body.deviceLabel || null,
+          });
+        }
+      } catch {
+        // RPC opcional quando SQL migration ainda não foi aplicada
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      sessionId: record.sessionId,
-      signedToken: record.signedToken,
+      preserved: Boolean(record.preserved),
+      sessionId: record.token,
+      rawSessionId: record.sessionId,
       expiresAt: record.expiresAt,
       claimedAt: record.claimedAt,
     });
@@ -2669,23 +2512,23 @@ export function registerCourseApiRoutes(
       return;
     }
     const rawSid = req.headers['x-fervec-session-id'];
-    const presented = typeof rawSid === 'string' ? rawSid.trim() : '';
-    const parsed = singleSessionManager.extractRawSessionId(auth.user.id, presented);
-    const sid = parsed.ok ? parsed.sessionId : presented;
+    const sid = typeof rawSid === 'string' ? rawSid.trim() : '';
     if (sid) {
-      singleSessionManager.clearSession(auth.user.id, sid);
-      try {
-        await auth.supabase.rpc('clear_active_session', {
-          p_session_id: sid,
-        });
-      } catch {
-        // optional
+      const cleared = singleSessionManager.clearSession(auth.user.id, sid);
+      if (cleared.cleared && cleared.sessionId) {
+        try {
+          await auth.supabase.rpc('clear_active_session', {
+            p_session_id: cleared.sessionId,
+          });
+        } catch {
+          // optional
+        }
       }
     }
     res.json({ ok: true });
   });
 
-  // Server-authoritative coupon validation (usa service_role quando disponível para contornar revoke em public.coupons)
+  // Server-authoritative coupon validation
   app.post('/api/coupons/validate', async (req: Request, res: Response) => {
     const auth = await resolveAuth(req, res);
     if (!auth) {
@@ -2701,12 +2544,10 @@ export function registerCourseApiRoutes(
       return;
     }
 
-    const dbClient = getAdminOrUserClient(auth.supabase);
-
     try {
-      const { data: couponRow, error } = await dbClient
+      const { data: couponRow, error } = await auth.supabase
         .from('coupons')
-        .select('code, discount_percent, course_scope, max_uses, uses_count, expires_at, active')
+        .select('id, code, discount_percent, course_scope, max_uses, uses_count, expires_at, active')
         .eq('code', code)
         .maybeSingle();
 
@@ -2731,28 +2572,7 @@ export function registerCourseApiRoutes(
         return;
       }
 
-      const { data: priorRedemption } = await dbClient
-        .from('coupon_redemptions')
-        .select('id')
-        .eq('coupon_code', couponRow.code)
-        .eq('user_id', auth.user.id)
-        .eq('course_slug', courseSlug)
-        .maybeSingle();
-      if (priorRedemption) {
-        res.status(409).json({ ok: false, error: 'Você já utilizou este cupom neste curso.' });
-        return;
-      }
-
-      const { data: dbCourse } = await dbClient
-        .from('courses')
-        .select('price_cents')
-        .eq('slug', courseSlug)
-        .maybeSingle();
-      const basePrice = getAuthoritativeCoursePriceCents({
-        courseSlug,
-        dbPriceCents: typeof dbCourse?.price_cents === 'number' ? dbCourse.price_cents : null,
-      }).priceCents;
-
+      const basePrice = getAuthoritativeCoursePriceCents({ courseSlug }).priceCents;
       const pct = Math.min(100, Math.max(0, Number(couponRow.discount_percent || 0)));
       const discountCents = Math.round((basePrice * pct) / 100);
       const totalCents = Math.max(0, basePrice - discountCents);
@@ -2881,23 +2701,21 @@ export function registerCourseApiRoutes(
       return;
     }
 
-    const flightKey = `${user.id}:${orderId}`;
-    if (inFlightWithdrawals.has(flightKey)) {
+    const lockKey = `${user.id}:${orderId}`;
+    if (inFlightWithdrawals.has(lockKey)) {
       res.status(409).json({
         ok: false,
-        code: 'WITHDRAWAL_IN_PROGRESS',
-        error: 'Solicitação de arrependimento já está em processamento para este pedido.',
+        code: 'WITHDRAWAL_IN_FLIGHT',
+        error: 'Solicitação de arrependimento já está em processamento. Aguarde alguns segundos.',
       });
       return;
     }
-
-    inFlightWithdrawals.add(flightKey);
-    const dbClient = getAdminOrUserClient(supabase);
+    inFlightWithdrawals.add(lockKey);
 
     try {
       const body = (req.body || {}) as { reason?: string };
 
-      const { data: orderRow } = await dbClient
+      const { data: orderRow } = await supabase
         .from('orders')
         .select('id, user_id, course_id, status, amount_cents, asaas_payment_id, paid_at, created_at')
         .eq('id', orderId)
@@ -2909,23 +2727,21 @@ export function registerCourseApiRoutes(
         return;
       }
 
-      const { data: existingWithdrawal } = await dbClient
+      const { data: existingWithdrawal } = await supabase
         .from('withdrawal_requests')
-        .select('id, status, protocol_code, refund_provider_id, refund_provider_status, requested_at')
+        .select('id, status, protocol_code, requested_at')
         .eq('order_id', orderRow.id)
         .eq('user_id', user.id)
         .maybeSingle();
 
       const existingStatus = String(existingWithdrawal?.status || '');
-      const canRetryFailedRefund =
-        Boolean(existingWithdrawal) &&
-        existingStatus === 'refund_failed' &&
-        orderRow.status !== 'refunded';
+      const isRetryAfterFailure = existingStatus === 'refund_failed';
 
       if (
-        (existingWithdrawal && !canRetryFailedRefund) ||
-        orderRow.status === 'refunded' ||
-        (orderRow.status === 'refund_requested' && !canRetryFailedRefund)
+        !isRetryAfterFailure &&
+        (existingWithdrawal ||
+          orderRow.status === 'refund_requested' ||
+          orderRow.status === 'refunded')
       ) {
         res.status(409).json({
           ok: false,
@@ -2937,7 +2753,10 @@ export function registerCourseApiRoutes(
         return;
       }
 
-      if (orderRow.status !== 'paid' && !canRetryFailedRefund) {
+      if (
+        !isRetryAfterFailure &&
+        orderRow.status !== 'paid'
+      ) {
         res.status(400).json({
           ok: false,
           error: 'A solicitação de arrependimento Art. 49 CDC aplica-se apenas a pedidos com pagamento confirmado.',
@@ -2945,9 +2764,21 @@ export function registerCourseApiRoutes(
         return;
       }
 
+      if (
+        isRetryAfterFailure &&
+        orderRow.status !== 'paid' &&
+        orderRow.status !== 'refund_requested'
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: 'O status atual deste pedido não permite retentativa de estorno.',
+        });
+        return;
+      }
+
       const paidTime = Date.parse(String(orderRow.paid_at || orderRow.created_at || ''));
       const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-      if (!canRetryFailedRefund && (!Number.isFinite(paidTime) || Date.now() - paidTime > sevenDaysMs)) {
+      if (!isRetryAfterFailure && (!Number.isFinite(paidTime) || Date.now() - paidTime > sevenDaysMs)) {
         res.status(400).json({
           ok: false,
           code: 'WITHDRAWAL_WINDOW_EXPIRED',
@@ -2958,8 +2789,13 @@ export function registerCourseApiRoutes(
 
       const nowIso = new Date().toISOString();
       const protocolCode =
-        (existingWithdrawal as { protocol_code?: string } | null)?.protocol_code ||
-        `ARR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        isRetryAfterFailure && typeof existingWithdrawal?.protocol_code === 'string' && existingWithdrawal.protocol_code
+          ? existingWithdrawal.protocol_code
+          : `ARR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const requestedAt =
+        isRetryAfterFailure && typeof existingWithdrawal?.requested_at === 'string' && existingWithdrawal.requested_at
+          ? existingWithdrawal.requested_at
+          : nowIso;
       const cleanReason =
         typeof body.reason === 'string' && body.reason.trim()
           ? body.reason.trim().slice(0, 400)
@@ -2980,7 +2816,11 @@ export function registerCourseApiRoutes(
           ? process.env.ASAAS_API_KEY?.trim()
           : process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim();
 
-      if (asaasKey && orderRow.asaas_payment_id) {
+      if (Number(orderRow.amount_cents || 0) === 0 && !orderRow.asaas_payment_id) {
+        withdrawalStatus = 'refunded';
+        nextOrderStatus = 'refunded';
+        refundProviderStatus = 'FREE_ORDER_CANCELED';
+      } else if (asaasKey && orderRow.asaas_payment_id) {
         const baseUrl =
           asaasEnv === 'production'
             ? (process.env.ASAAS_API_URL || 'https://api.asaas.com/v3').replace(/\/+$/, '')
@@ -3003,40 +2843,90 @@ export function registerCourseApiRoutes(
             id?: string;
             status?: string;
           };
+
           if (refundRes.ok) {
-            const normalizedProviderStatus = String(refundJson.status || '').trim().toUpperCase();
             refundProviderId = refundJson.id || String(orderRow.asaas_payment_id);
-            refundProviderStatus = normalizedProviderStatus || 'REFUND_REQUESTED';
-            if (normalizedProviderStatus === 'REFUNDED') {
+            let verifiedStatus = String(refundJson.status || '').toUpperCase();
+
+            if (verifiedStatus !== 'REFUNDED') {
+              try {
+                const checkRes = await fetch(
+                  `${baseUrl}/payments/${encodeURIComponent(String(orderRow.asaas_payment_id))}`,
+                  {
+                    method: 'GET',
+                    headers: { Accept: 'application/json', access_token: asaasKey },
+                    signal: AbortSignal.timeout(4000),
+                  }
+                );
+                if (checkRes.ok) {
+                  const checkJson = (await checkRes.json().catch(() => ({}))) as { status?: string };
+                  if (checkJson.status) verifiedStatus = String(checkJson.status).toUpperCase();
+                }
+              } catch {
+                // Keep initial response status if GET verification times out
+              }
+            }
+
+            if (verifiedStatus === 'REFUNDED') {
               withdrawalStatus = 'refunded';
               nextOrderStatus = 'refunded';
+              refundProviderStatus = 'REFUNDED';
             } else {
               withdrawalStatus = 'approved_refund_pending';
               nextOrderStatus = 'refund_requested';
+              refundProviderStatus = verifiedStatus || 'REFUND_REQUESTED';
             }
           } else {
             withdrawalStatus = 'refund_failed';
             nextOrderStatus = 'refund_requested';
-            refundProviderStatus = `FAILED_HTTP_${refundRes.status}`;
+            refundProviderStatus = `ASAAS_HTTP_${refundRes.status}`;
           }
         } catch {
           withdrawalStatus = 'refund_failed';
           nextOrderStatus = 'refund_requested';
-          refundProviderStatus = 'FAILED_TIMEOUT';
+          refundProviderStatus = 'ASAAS_TIMEOUT_OR_NETWORK';
         }
+      } else {
+        refundProviderStatus = 'PENDING_MANUAL_NO_PROVIDER_KEY';
       }
 
-      if (canRetryFailedRefund && existingWithdrawal?.id) {
-        await dbClient
+      const dbWriter = getServiceSupabaseClient() ?? supabase;
+
+      if (isRetryAfterFailure && existingWithdrawal?.id) {
+        const updatePayload: Record<string, unknown> = {
+          status: withdrawalStatus,
+          reason: cleanReason,
+          processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
+          refund_provider_id: refundProviderId,
+          refund_provider_status: refundProviderStatus,
+          updated_at: nowIso,
+        };
+        let updateRes = await dbWriter
           .from('withdrawal_requests')
-          .update({
-            status: withdrawalStatus,
-            refund_provider_id: refundProviderId,
-            refund_provider_status: refundProviderStatus,
-            processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
-          })
+          .update(updatePayload)
           .eq('id', existingWithdrawal.id)
           .eq('user_id', user.id);
+
+        if (updateRes.error && isMissingVersioningColumnError(updateRes.error)) {
+          updateRes = await dbWriter
+            .from('withdrawal_requests')
+            .update({
+              status: withdrawalStatus === 'refund_failed' ? 'approved_refund_pending' : withdrawalStatus,
+              reason: cleanReason,
+              processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
+              updated_at: nowIso,
+            })
+            .eq('id', existingWithdrawal.id)
+            .eq('user_id', user.id);
+        }
+
+        if (updateRes.error) {
+          res.status(500).json({
+            ok: false,
+            error: 'Não foi possível atualizar o status da solicitação de arrependimento.',
+          });
+          return;
+        }
       } else {
         const baseWithdrawalRow = {
           user_id: user.id,
@@ -3044,11 +2934,11 @@ export function registerCourseApiRoutes(
           course_id: orderRow.course_id,
           reason: cleanReason,
           status: withdrawalStatus,
-          requested_at: nowIso,
+          requested_at: requestedAt,
           processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
         };
 
-        let insertRes = await dbClient.from('withdrawal_requests').insert({
+        let insertRes = await dbWriter.from('withdrawal_requests').insert({
           ...baseWithdrawalRow,
           protocol_code: protocolCode,
           refund_provider_id: refundProviderId,
@@ -3056,12 +2946,14 @@ export function registerCourseApiRoutes(
         });
 
         if (insertRes.error && isMissingVersioningColumnError(insertRes.error)) {
-          insertRes = await dbClient.from('withdrawal_requests').insert(baseWithdrawalRow);
+          insertRes = await dbWriter.from('withdrawal_requests').insert({
+            ...baseWithdrawalRow,
+            status: withdrawalStatus === 'refund_failed' ? 'approved_refund_pending' : withdrawalStatus,
+          });
         }
 
         if (insertRes.error) {
-          const dup =
-            insertRes.error.code === '23505' || /duplicate/i.test(insertRes.error.message || '');
+          const dup = insertRes.error.code === '23505' || /duplicate/i.test(insertRes.error.message || '');
           if (dup) {
             res.status(409).json({
               ok: false,
@@ -3078,7 +2970,7 @@ export function registerCourseApiRoutes(
         }
       }
 
-      const { error: orderUpdateErr } = await dbClient
+      const { error: orderUpdateErr } = await dbWriter
         .from('orders')
         .update({ status: nextOrderStatus, updated_at: nowIso })
         .eq('id', orderRow.id)
@@ -3092,20 +2984,20 @@ export function registerCourseApiRoutes(
         return;
       }
 
-      // Verifica se existe outro pedido 'paid' para o mesmo curso antes de revogar matrícula
-      const { data: otherPaidOrders } = await dbClient
+      // Verifica se existe outro pedido pago distinto para este curso antes de revogar matrícula
+      const { data: remainingPaidOrders } = await dbWriter
         .from('orders')
-        .select('id, status')
+        .select('id')
         .eq('user_id', user.id)
         .eq('course_id', orderRow.course_id)
         .eq('status', 'paid');
 
-      const hasAnotherPaidOrder = Array.isArray(otherPaidOrders)
-        ? otherPaidOrders.some((o) => o && o.id !== orderRow.id && o.status === 'paid')
+      const hasAnotherPaidOrder = Array.isArray(remainingPaidOrders)
+        ? remainingPaidOrders.some((row) => String((row as { id?: unknown }).id || '') !== orderRow.id)
         : false;
 
       if (!hasAnotherPaidOrder) {
-        await dbClient
+        await dbWriter
           .from('student_enrollments')
           .update({ status: 'canceled', updated_at: nowIso })
           .eq('user_id', user.id)
@@ -3120,12 +3012,14 @@ export function registerCourseApiRoutes(
         withdrawalStatus,
         refundProviderStatus,
         message:
-          withdrawalStatus === 'refund_failed'
-            ? `Protocolo ${protocolCode} registrado e acesso suspenso. A API do provedor falhou momentaneamente ao iniciar o estorno automático; você pode tentar novamente ou acionar fervecrgastronomia@gmail.com.`
-            : `Solicitação de arrependimento (Art. 49 do CDC) registrada sob protocolo ${protocolCode}. O acesso ao curso foi revogado e o estorno segue pelo meio de pagamento original; dúvidas: fervecrgastronomia@gmail.com.`,
+          withdrawalStatus === 'refunded'
+            ? `Protocolo ${protocolCode}: arrependimento Art. 49 CDC confirmado e estorno liquidado junto ao meio de pagamento.`
+            : withdrawalStatus === 'refund_failed'
+              ? `Protocolo ${protocolCode} registrado e acesso revogado, mas o gateway retornou falha temporária no estorno (${refundProviderStatus}). Tente novamente ou contate fervecrgastronomia@gmail.com.`
+              : `Solicitação de arrependimento (Art. 49 do CDC) registrada sob protocolo ${protocolCode}. O acesso ao curso foi revogado e o estorno segue em processamento pelo meio de pagamento original; dúvidas: fervecrgastronomia@gmail.com.`,
       });
     } finally {
-      inFlightWithdrawals.delete(flightKey);
+      inFlightWithdrawals.delete(lockKey);
     }
   });
 

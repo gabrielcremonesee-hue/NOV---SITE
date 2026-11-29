@@ -104,7 +104,9 @@ async function getAccessToken(): Promise<string | null> {
 }
 
 const CLIENT_SESSION_KEY = 'fervec-client-session-id';
+const CLIENT_SESSION_USER_KEY = 'fervec-client-session-uid';
 let inMemoryFallbackSessionId: string | null = null;
+let inMemoryFallbackSessionUid: string | null = null;
 
 function generateSessionUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -113,32 +115,84 @@ function generateSessionUuid(): string {
   return `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-export function getOrCreateClientSessionId(): string {
-  if (typeof sessionStorage === 'undefined') {
-    if (!inMemoryFallbackSessionId) inMemoryFallbackSessionId = generateSessionUuid();
-    return inMemoryFallbackSessionId;
-  }
+function readStorageSafe(storage: Storage | undefined, key: string): string | null {
+  if (!storage) return null;
   try {
-    let existing = sessionStorage.getItem(CLIENT_SESSION_KEY);
-    if (!existing || existing.length < 8 || existing === 'server-session' || existing === 'browser-session') {
-      existing = generateSessionUuid();
-      sessionStorage.setItem(CLIENT_SESSION_KEY, existing);
-    }
-    return existing;
+    return storage.getItem(key);
   } catch {
-    if (!inMemoryFallbackSessionId) inMemoryFallbackSessionId = generateSessionUuid();
-    return inMemoryFallbackSessionId;
+    return null;
   }
+}
+
+function writeStorageSafe(storage: Storage | undefined, key: string, value: string): void {
+  if (!storage) return;
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+function removeStorageSafe(storage: Storage | undefined, key: string): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+export function setClientSessionToken(token: string, userId?: string): void {
+  const clean = String(token || '').trim();
+  if (!clean) return;
+  inMemoryFallbackSessionId = clean;
+  if (userId) inMemoryFallbackSessionUid = userId;
+  const ls = typeof localStorage !== 'undefined' ? localStorage : undefined;
+  const ss = typeof sessionStorage !== 'undefined' ? sessionStorage : undefined;
+  writeStorageSafe(ls, CLIENT_SESSION_KEY, clean);
+  writeStorageSafe(ss, CLIENT_SESSION_KEY, clean);
+  if (userId) {
+    writeStorageSafe(ls, CLIENT_SESSION_USER_KEY, userId);
+    writeStorageSafe(ss, CLIENT_SESSION_USER_KEY, userId);
+  }
+}
+
+export function getClientSessionOwner(): string | null {
+  const ls = typeof localStorage !== 'undefined' ? localStorage : undefined;
+  const ss = typeof sessionStorage !== 'undefined' ? sessionStorage : undefined;
+  return (
+    readStorageSafe(ls, CLIENT_SESSION_USER_KEY) ||
+    readStorageSafe(ss, CLIENT_SESSION_USER_KEY) ||
+    inMemoryFallbackSessionUid
+  );
+}
+
+export function getOrCreateClientSessionId(): string {
+  const ls = typeof localStorage !== 'undefined' ? localStorage : undefined;
+  const ss = typeof sessionStorage !== 'undefined' ? sessionStorage : undefined;
+  let existing =
+    readStorageSafe(ls, CLIENT_SESSION_KEY) ||
+    readStorageSafe(ss, CLIENT_SESSION_KEY) ||
+    inMemoryFallbackSessionId;
+
+  if (!existing || existing.length < 8 || existing === 'server-session' || existing === 'browser-session') {
+    existing = generateSessionUuid();
+  }
+  inMemoryFallbackSessionId = existing;
+  writeStorageSafe(ls, CLIENT_SESSION_KEY, existing);
+  writeStorageSafe(ss, CLIENT_SESSION_KEY, existing);
+  return existing;
 }
 
 export function resetClientSessionId(): void {
   inMemoryFallbackSessionId = null;
-  if (typeof sessionStorage === 'undefined') return;
-  try {
-    sessionStorage.removeItem(CLIENT_SESSION_KEY);
-  } catch {
-    // ignore
-  }
+  inMemoryFallbackSessionUid = null;
+  const ls = typeof localStorage !== 'undefined' ? localStorage : undefined;
+  const ss = typeof sessionStorage !== 'undefined' ? sessionStorage : undefined;
+  removeStorageSafe(ls, CLIENT_SESSION_KEY);
+  removeStorageSafe(ls, CLIENT_SESSION_USER_KEY);
+  removeStorageSafe(ss, CLIENT_SESSION_KEY);
+  removeStorageSafe(ss, CLIENT_SESSION_USER_KEY);
 }
 
 async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
@@ -158,15 +212,30 @@ async function authFetch(input: string, init: RequestInit = {}): Promise<Respons
   });
 }
 
-export async function claimActiveServerSession(): Promise<boolean> {
+export async function claimActiveServerSession(options?: {
+  forceNew?: boolean;
+  userId?: string;
+}): Promise<boolean> {
   try {
     const token = await getAccessToken();
     if (!token) return false;
+    const currentSid = getOrCreateClientSessionId();
+    const owner = getClientSessionOwner();
+    const sameUser = !options?.userId || !owner || owner === options.userId;
+    const preserveIfValid = !options?.forceNew && sameUser && currentSid.startsWith('fv1.');
     const res = await authFetch('/api/session/claim', {
       method: 'POST',
-      body: JSON.stringify({ sessionId: getOrCreateClientSessionId() }),
+      body: JSON.stringify({
+        ...(preserveIfValid ? { sessionId: currentSid, preserveIfValid: true } : { preserveIfValid: false }),
+        deviceLabel: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'web',
+      }),
     });
-    return res.ok;
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => ({}))) as { sessionId?: string };
+    if (typeof data?.sessionId === 'string' && data.sessionId.trim()) {
+      setClientSessionToken(data.sessionId.trim(), options?.userId);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -182,6 +251,52 @@ export async function logoutServerSession(): Promise<void> {
     // ignore
   } finally {
     resetClientSessionId();
+  }
+}
+
+export async function validateCouponOnServer(
+  code: string,
+  courseSlug = 'massas-italianas'
+): Promise<{
+  ok: boolean;
+  code?: string;
+  discountPercent?: number;
+  discountCents?: number;
+  totalCents?: number;
+  isFree?: boolean;
+  error?: string;
+}> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return { ok: false, error: 'Entre na sua conta para validar o cupom no servidor.' };
+    }
+    const res = await authFetch('/api/coupons/validate', {
+      method: 'POST',
+      body: JSON.stringify({ code, courseSlug }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      code?: string;
+      discountPercent?: number;
+      discountCents?: number;
+      totalCents?: number;
+      isFree?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'Cupom inválido ou indisponível no servidor.' };
+    }
+    return {
+      ok: true,
+      code: data.code,
+      discountPercent: data.discountPercent,
+      discountCents: data.discountCents,
+      totalCents: data.totalCents,
+      isFree: Boolean(data.isFree),
+    };
+  } catch {
+    return { ok: false, error: 'Falha de comunicação ao validar o cupom.' };
   }
 }
 
@@ -212,7 +327,16 @@ export async function recordLegalAcceptance(payload: {
 export async function requestOrderWithdrawal(
   orderId: string,
   reason?: string
-): Promise<{ ok: boolean; message?: string; status?: string; orderId?: string }> {
+): Promise<{
+  ok: boolean;
+  code?: string;
+  message?: string;
+  status?: string;
+  withdrawalStatus?: string;
+  protocolCode?: string | null;
+  refundProviderStatus?: string | null;
+  orderId?: string;
+}> {
   try {
     const token = await getAccessToken();
     if (!token) {
@@ -224,18 +348,31 @@ export async function requestOrderWithdrawal(
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      code?: string;
       error?: string;
       message?: string;
       status?: string;
+      withdrawalStatus?: string;
+      protocolCode?: string | null;
+      refundProviderStatus?: string | null;
       orderId?: string;
     };
     if (!res.ok) {
-      return { ok: false, message: data.error || data.message || 'Não foi possível processar o arrependimento.' };
+      return {
+        ok: false,
+        code: data.code,
+        protocolCode: data.protocolCode ?? null,
+        withdrawalStatus: data.withdrawalStatus || data.status,
+        message: data.error || data.message || 'Não foi possível processar o arrependimento.',
+      };
     }
     return {
       ok: true,
       message: data.message || 'Solicitação de arrependimento (Art. 49 CDC) registrada.',
       status: data.status,
+      withdrawalStatus: data.withdrawalStatus,
+      protocolCode: data.protocolCode ?? null,
+      refundProviderStatus: data.refundProviderStatus ?? null,
       orderId: data.orderId || orderId,
     };
   } catch {
@@ -262,6 +399,18 @@ export interface ServerAdminTelemetry {
     confirmed: boolean;
     envVarName?: string;
     note?: string | null;
+  };
+  launchLock?: {
+    locked: boolean;
+    environment?: 'sandbox' | 'production';
+    priceConfirmed: boolean;
+    commercialApproved?: boolean;
+    commercialLaunchApproved?: boolean;
+    legalPendingCleared: boolean;
+    addressPending?: boolean;
+    supplierAddressPending?: boolean;
+    blockers: Array<string | { code: string; envVar?: string; message: string }>;
+    reasons?: string[];
   };
   supplierMaskedCpf?: string;
   addressPending?: boolean;

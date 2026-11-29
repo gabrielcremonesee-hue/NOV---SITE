@@ -4,6 +4,7 @@ import {
   OrderRecord,
   processAsaasWebhook,
   sanitizeWebhookHeaders,
+  verifyWebhookToken,
   WebhookRepository,
 } from './logic.ts';
 
@@ -41,11 +42,13 @@ function readWebhookSecurityToken(environment: 'sandbox' | 'production'): string
 
 function createSupabaseAdminClient(): SupabaseClient {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim();
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
+  const serviceRoleKey =
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
+    Deno.env.get('SUPABASE_SECRET_KEY')?.trim();
 
   if (!supabaseUrl || !serviceRoleKey) {
     throw new Error(
-      'Variáveis SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY não configuradas no ambiente da Edge Function.'
+      'Variáveis SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY/SUPABASE_SECRET_KEY não configuradas no ambiente da Edge Function.'
     );
   }
 
@@ -249,18 +252,17 @@ function createSupabaseWebhookRepo(
         return;
       }
 
-      // Reembolso/estorno/chargeback revoga a matrícula apenas se não existir outro pedido pago ativo no mesmo curso
+      // Reembolso/estorno/chargeback revoga matrícula apenas se não houver outro pedido pago ativo para o mesmo curso
       if (revokeAccess && existing?.id) {
-        const { data: remainingPaid } = await supabase
+        const { data: otherPaidOrders } = await supabase
           .from('orders')
           .select('id')
           .eq('user_id', userId)
           .eq('course_id', courseId)
           .eq('status', 'paid')
-          .limit(1)
-          .maybeSingle();
+          .limit(1);
 
-        if (!remainingPaid?.id) {
+        if (!otherPaidOrders || otherPaidOrders.length === 0) {
           await supabase
             .from('student_enrollments')
             .update({
@@ -272,23 +274,26 @@ function createSupabaseWebhookRepo(
       }
     },
 
-    async syncWithdrawalStatus({ orderId, refundState, refundProviderId, providerStatus, updatedAt }) {
-      const targetStatus =
-        refundState === 'confirmed'
-          ? 'refunded'
-          : refundState === 'failed'
-            ? 'refund_failed'
-            : 'approved_refund_pending';
-
-      await supabase
+    async syncWithdrawalStatus({
+      orderId,
+      refundState,
+      asaasPaymentId,
+      providerStatus,
+      updatedAt,
+    }) {
+      const { error } = await supabase
         .from('withdrawal_requests')
         .update({
-          status: targetStatus,
-          refund_provider_id: refundProviderId,
-          ...(providerStatus ? { refund_provider_status: providerStatus } : {}),
-          ...(refundState === 'confirmed' ? { processed_at: updatedAt } : {}),
+          status: refundState,
+          refund_provider_id: asaasPaymentId,
+          refund_provider_status: providerStatus,
+          ...(refundState === 'refunded' ? { processed_at: updatedAt } : {}),
         })
         .eq('order_id', orderId);
+
+      if (error) {
+        console.warn('Aviso ao sincronizar status de withdrawal_requests:', error.message);
+      }
     },
 
     async notifyPaymentConfirmed({
@@ -347,7 +352,10 @@ Deno.serve(async (req: Request) => {
 
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() || '';
-    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() || '';
+    const serviceRoleKey =
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
+      Deno.env.get('SUPABASE_SECRET_KEY')?.trim() ||
+      '';
     const environment = resolveEnvironment();
     const supabase = createSupabaseAdminClient();
     const repo = createSupabaseWebhookRepo(supabase, { supabaseUrl, serviceRoleKey });
@@ -362,7 +370,7 @@ Deno.serve(async (req: Request) => {
         eventType: null,
         asaasPaymentId: null,
         externalReference: null,
-        tokenValid: Boolean(expectedToken && providedToken && expectedToken.trim() === providedToken.trim()),
+        tokenValid: verifyWebhookToken(providedToken, expectedToken),
         requestHeaders: sanitizeWebhookHeaders(req.headers),
         payload: { invalidJsonBody: rawText.slice(0, 4000) },
         receivedAt: nowIso,

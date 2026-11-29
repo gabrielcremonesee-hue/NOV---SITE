@@ -401,36 +401,7 @@ test('processAsaasWebhook blocks automatic access re-grant when order is in refu
   assert.equal(mem.orders.get(orderId)?.status, 'refund_requested');
 });
 
-test('processAsaasWebhook returns HTTP 200 ignored when order is not found to prevent queue pausing', async () => {
-  const mem = createInMemoryRepo([]);
-
-  const res = await processAsaasWebhook({
-    rawBody: {
-      id: 'evt_orphan_1',
-      event: 'PAYMENT_CONFIRMED',
-      payment: {
-        id: 'pay_orphan_999',
-        status: 'CONFIRMED',
-        value: 12.9,
-        billingType: 'PIX',
-        externalReference: '00000000-0000-4000-8000-000000000000',
-      },
-    },
-    providedToken: 'secret-prod-token',
-    expectedToken: 'secret-prod-token',
-    environment: 'production',
-    repo: mem.repo,
-  });
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.ok, true);
-  assert.equal(res.body.ignored, true);
-  assert.equal(res.body.reason, 'ORDER_NOT_FOUND');
-  assert.equal(mem.webhookLogs[0]?.processingStatus, 'not_found');
-  assert.equal(mem.webhookLogs[0]?.httpStatus, 200);
-});
-
-test('processAsaasWebhook separates PAYMENT_REFUND_IN_PROGRESS from PAYMENT_REFUND_DENIED recovery', async () => {
+test('processAsaasWebhook synchronizes withdrawal_requests across PAYMENT_REFUND_IN_PROGRESS, PAYMENT_REFUND_DENIED, and PAYMENT_REFUNDED', async () => {
   const orderId = '77777777-7777-4777-8777-777777777777';
   const mem = createInMemoryRepo([
     {
@@ -438,14 +409,14 @@ test('processAsaasWebhook separates PAYMENT_REFUND_IN_PROGRESS from PAYMENT_REFU
       user_id: 'user-7',
       course_id: 'course-italiana',
       status: 'paid',
-      asaas_payment_id: 'pay_ref_flow',
-      paid_at: '2026-11-16T10:00:00.000Z',
+      asaas_payment_id: 'pay_ref_sync',
+      paid_at: '2026-11-28T10:00:00.000Z',
     },
   ]);
 
-  const syncedWithdrawals: Array<{ orderId: string; refundState: string }> = [];
-  mem.repo.syncWithdrawalStatus = async ({ orderId: oid, refundState }) => {
-    syncedWithdrawals.push({ orderId: oid, refundState });
+  const synced: Array<{ orderId: string; status: string; providerStatus: string }> = [];
+  mem.repo.syncWithdrawalStatus = async ({ orderId: oid, refundState, refundProviderStatus }) => {
+    synced.push({ orderId: oid, status: refundState, providerStatus: refundProviderStatus });
   };
 
   const inProgress = await processAsaasWebhook({
@@ -453,44 +424,55 @@ test('processAsaasWebhook separates PAYMENT_REFUND_IN_PROGRESS from PAYMENT_REFU
       id: 'evt_ref_progress',
       event: 'PAYMENT_REFUND_IN_PROGRESS',
       payment: {
-        id: 'pay_ref_flow',
+        id: 'pay_ref_sync',
         status: 'REFUND_REQUESTED',
         externalReference: orderId,
       },
     },
-    providedToken: 'secret-prod-token',
-    expectedToken: 'secret-prod-token',
-    environment: 'production',
+    providedToken: 'secret-sandbox-token',
+    expectedToken: 'secret-sandbox-token',
     repo: mem.repo,
   });
-
   assert.equal(inProgress.statusCode, 200);
-  assert.equal(inProgress.body.orderStatus, 'refund_requested');
-  assert.equal(inProgress.body.accessRevoked, true);
+  assert.equal(mem.orders.get(orderId)?.status, 'refund_requested');
   assert.equal(mem.enrollments.get('user-7:course-italiana')?.status, 'canceled');
-  assert.deepEqual(syncedWithdrawals[0], { orderId, refundState: 'in_progress' });
+  assert.equal(synced[0]?.status, 'approved_refund_pending');
 
   const denied = await processAsaasWebhook({
     rawBody: {
       id: 'evt_ref_denied',
       event: 'PAYMENT_REFUND_DENIED',
       payment: {
-        id: 'pay_ref_flow',
-        status: 'RECEIVED',
+        id: 'pay_ref_sync',
+        status: 'CONFIRMED',
         externalReference: orderId,
       },
     },
-    providedToken: 'secret-prod-token',
-    expectedToken: 'secret-prod-token',
-    environment: 'production',
+    providedToken: 'secret-sandbox-token',
+    expectedToken: 'secret-sandbox-token',
     repo: mem.repo,
   });
-
   assert.equal(denied.statusCode, 200);
-  assert.equal(denied.body.orderStatus, 'paid');
-  assert.equal(denied.body.accessGranted, true);
-  assert.equal(mem.enrollments.get('user-7:course-italiana')?.status, 'in_progress');
-  assert.deepEqual(syncedWithdrawals[1], { orderId, refundState: 'failed' });
+  assert.equal(mem.orders.get(orderId)?.status, 'refund_requested');
+  assert.equal(synced[1]?.status, 'refund_failed');
+
+  const completed = await processAsaasWebhook({
+    rawBody: {
+      id: 'evt_ref_done',
+      event: 'PAYMENT_REFUNDED',
+      payment: {
+        id: 'pay_ref_sync',
+        status: 'REFUNDED',
+        externalReference: orderId,
+      },
+    },
+    providedToken: 'secret-sandbox-token',
+    expectedToken: 'secret-sandbox-token',
+    repo: mem.repo,
+  });
+  assert.equal(completed.statusCode, 200);
+  assert.equal(mem.orders.get(orderId)?.status, 'refunded');
+  assert.equal(synced[2]?.status, 'refunded');
 });
 
 

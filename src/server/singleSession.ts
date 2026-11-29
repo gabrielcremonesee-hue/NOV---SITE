@@ -1,30 +1,97 @@
-import crypto from 'crypto';
-
-export const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const SIGNED_TOKEN_PREFIX = 'fv1';
+import crypto from 'node:crypto';
 
 export interface ActiveSessionRecord {
   userId: string;
   sessionId: string;
-  signedToken: string;
+  token: string;
   createdAt: string;
   claimedAt: string;
   lastSeenAt: string;
   expiresAt: string;
+  expiresAtMs: number;
   deviceLabel?: string;
 }
 
-export class SingleActiveSessionManager {
-  private readonly sessions = new Map<string, ActiveSessionRecord>();
-  private readonly ephemeralSecret = crypto.randomBytes(32).toString('hex');
+export interface ClaimSessionOptions {
+  providedTokenOrId?: string | null;
+  deviceLabel?: string;
+  preserveIfValid?: boolean;
+  dbSession?: {
+    sessionId?: string | null;
+    expiresAt?: string | null;
+  } | null;
+}
 
-  private getSigningSecret(): string {
-    const envSecret =
-      typeof process !== 'undefined' && typeof process.env?.FERVEC_SESSION_SECRET === 'string'
-        ? process.env.FERVEC_SESSION_SECRET.trim()
-        : '';
-    return envSecret || this.ephemeralSecret;
+export type SessionVerificationResult =
+  | {
+      ok: true;
+      sessionId: string;
+      token: string;
+      expiresAt: string;
+    }
+  | {
+      ok: false;
+      code:
+        | 'SESSION_REQUIRED'
+        | 'SESSION_INVALID'
+        | 'SESSION_EXPIRED'
+        | 'SESSION_SUPERSEDED';
+      message: string;
+    };
+
+export interface VerifiedTokenPayload {
+  sid: string;
+  expMs: number;
+  token: string;
+}
+
+const TOKEN_PREFIX = 'fv1';
+const DUMMY_SESSION_IDS = new Set([
+  'server-session',
+  'browser-session',
+  'guest',
+  'undefined',
+  'null',
+]);
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+let warnedMissingSecret = false;
+
+export function resolveSessionSecret(
+  env: Record<string, string | undefined> = typeof process !== 'undefined' ? process.env : {}
+): string {
+  const configured = String(env.FERVEC_SESSION_SECRET || '').trim();
+  if (configured.length >= 16) {
+    return configured;
   }
+  if (
+    !warnedMissingSecret &&
+    String(env.NODE_ENV || '').trim().toLowerCase() === 'production'
+  ) {
+    warnedMissingSecret = true;
+    console.warn(
+      '[FerveC Security] FERVEC_SESSION_SECRET ausente; usando segredo efêmero em memória.'
+    );
+  }
+  return configured ? `${configured}:${EPHEMERAL_FALLBACK_SECRET}` : EPHEMERAL_FALLBACK_SECRET;
+}
+
+export function resolveSessionTtlSeconds(
+  env: Record<string, string | undefined> = typeof process !== 'undefined' ? process.env : {}
+): number {
+  const raw = Number(env.FERVEC_SESSION_TTL_SECONDS || 86400);
+  if (!Number.isFinite(raw)) return 86400;
+  return Math.min(2592000, Math.max(300, Math.round(raw)));
+}
+
+function constantTimeEqualsB64Url(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+class SingleActiveSessionManager {
+  private readonly sessions = new Map<string, ActiveSessionRecord>();
 
   public normalizeUserKey(userId: string): string {
     return String(userId || '').trim().toLowerCase();
@@ -34,122 +101,207 @@ export class SingleActiveSessionManager {
     return crypto.randomUUID();
   }
 
-  public createSignedToken(
+  public signSessionToken(
     userId: string,
     sessionId: string,
-    expiresAtMs: number = Date.now() + DEFAULT_SESSION_TTL_MS
+    expiresAtMs: number,
+    env?: Record<string, string | undefined>
   ): string {
-    const cleanUid = this.normalizeUserKey(userId);
-    const cleanSid = String(sessionId || '').trim();
-    const payload = `${cleanUid}|${cleanSid}|${expiresAtMs}`;
+    const key = this.normalizeUserKey(userId);
+    const payload = `${key}:${sessionId}:${expiresAtMs}`;
     const sig = crypto
-      .createHmac('sha256', this.getSigningSecret())
+      .createHmac('sha256', resolveSessionSecret(env))
       .update(payload)
       .digest('base64url');
-    return `${SIGNED_TOKEN_PREFIX}.${cleanSid}.${expiresAtMs}.${sig}`;
+    return `${TOKEN_PREFIX}.${sessionId}.${expiresAtMs}.${sig}`;
   }
 
-  public verifySignedToken(
+  public verifySignedSessionToken(
     userId: string,
-    token: string,
-    nowMs: number = Date.now()
-  ): { ok: true; sessionId: string; expiresAtMs: number } | { ok: false; code: 'INVALID_SIGNATURE' | 'SESSION_EXPIRED' } {
-    const parts = String(token || '').trim().split('.');
-    if (parts.length !== 4 || parts[0] !== SIGNED_TOKEN_PREFIX) {
-      return { ok: false, code: 'INVALID_SIGNATURE' };
+    rawToken: string | null | undefined,
+    nowMs = Date.now(),
+    env?: Record<string, string | undefined>
+  ):
+    | { ok: true; data: VerifiedTokenPayload }
+    | {
+        ok: false;
+        code: 'SESSION_REQUIRED' | 'SESSION_INVALID' | 'SESSION_EXPIRED';
+        message: string;
+      } {
+    const key = this.normalizeUserKey(userId);
+    const clean = String(rawToken || '').trim();
+    if (!key || !clean || DUMMY_SESSION_IDS.has(clean.toLowerCase())) {
+      return {
+        ok: false,
+        code: 'SESSION_REQUIRED',
+        message:
+          'Identificador de sessão ativa obrigatório. Faça login novamente para continuar.',
+      };
     }
+
+    const parts = clean.split('.');
+    if (parts.length !== 4 || parts[0] !== TOKEN_PREFIX) {
+      return {
+        ok: false,
+        code: 'SESSION_INVALID',
+        message:
+          'Token de sessão inválido ou não assinado pelo servidor. Faça login novamente.',
+      };
+    }
+
     const [, sid, expRaw, providedSig] = parts;
-    const expiresAtMs = Number(expRaw);
-    if (!sid || sid.length < 8 || !Number.isFinite(expiresAtMs) || !providedSig) {
-      return { ok: false, code: 'INVALID_SIGNATURE' };
+    if (
+      !sid ||
+      sid.length < 16 ||
+      sid.length > 64 ||
+      !/^[A-Za-z0-9_-]+$/.test(sid) ||
+      !/^\d{10,16}$/.test(expRaw) ||
+      !providedSig
+    ) {
+      return {
+        ok: false,
+        code: 'SESSION_INVALID',
+        message: 'Token de sessão malformado. Faça login novamente.',
+      };
     }
-    const cleanUid = this.normalizeUserKey(userId);
+
+    const expMs = Number(expRaw);
     const expectedSig = crypto
-      .createHmac('sha256', this.getSigningSecret())
-      .update(`${cleanUid}|${sid}|${expiresAtMs}`)
+      .createHmac('sha256', resolveSessionSecret(env))
+      .update(`${key}:${sid}:${expMs}`)
       .digest('base64url');
 
-    const a = Buffer.from(providedSig, 'utf8');
-    const b = Buffer.from(expectedSig, 'utf8');
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return { ok: false, code: 'INVALID_SIGNATURE' };
+    if (!constantTimeEqualsB64Url(providedSig, expectedSig)) {
+      return {
+        ok: false,
+        code: 'SESSION_INVALID',
+        message:
+          'Assinatura de sessão inválida ou pertencente a outra conta. Faça login novamente.',
+      };
     }
-    if (expiresAtMs <= nowMs) {
-      return { ok: false, code: 'SESSION_EXPIRED' };
-    }
-    return { ok: true, sessionId: sid, expiresAtMs };
-  }
 
-  public extractRawSessionId(userId: string, presented?: string | null): {
-    ok: boolean;
-    sessionId: string;
-    signed: boolean;
-    errorCode?: 'SESSION_REQUIRED' | 'INVALID_SIGNATURE' | 'SESSION_EXPIRED';
-  } {
-    const clean = String(presented || '').trim();
-    if (!clean) {
-      return { ok: false, sessionId: '', signed: false, errorCode: 'SESSION_REQUIRED' };
+    if (!Number.isFinite(expMs) || nowMs >= expMs) {
+      return {
+        ok: false,
+        code: 'SESSION_EXPIRED',
+        message: 'Sua sessão expirou por segurança. Faça login novamente para continuar.',
+      };
     }
-    if (clean.startsWith(`${SIGNED_TOKEN_PREFIX}.`)) {
-      const verified = this.verifySignedToken(userId, clean);
-      if (!verified.ok) {
-        return { ok: false, sessionId: '', signed: true, errorCode: verified.code };
-      }
-      return { ok: true, sessionId: verified.sessionId, signed: true };
-    }
-    if (clean.length < 8) {
-      return { ok: false, sessionId: '', signed: false, errorCode: 'SESSION_REQUIRED' };
-    }
-    return { ok: true, sessionId: clean, signed: false };
+
+    return {
+      ok: true,
+      data: { sid, expMs, token: clean },
+    };
   }
 
   public activateSession(
     userId: string,
-    providedSessionId?: string,
-    deviceLabel = '',
-    ttlMs: number = DEFAULT_SESSION_TTL_MS
-  ): ActiveSessionRecord {
+    optsOrSid?: string | ClaimSessionOptions | null,
+    deviceLabelArg = '',
+    env?: Record<string, string | undefined>
+  ): ActiveSessionRecord & { preserved?: boolean } {
     const key = this.normalizeUserKey(userId);
+    const opts: ClaimSessionOptions =
+      typeof optsOrSid === 'string' || optsOrSid === undefined || optsOrSid === null
+        ? { providedTokenOrId: optsOrSid, deviceLabel: deviceLabelArg }
+        : optsOrSid;
+
     const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const expiresAtMs = nowMs + Math.max(1000, ttlMs);
-    const rawProvided = String(providedSessionId || '').trim();
-    const extracted = rawProvided.startsWith(`${SIGNED_TOKEN_PREFIX}.`)
-      ? rawProvided.split('.')[1] || ''
-      : rawProvided;
-    const sessionId = extracted.length >= 8 ? extracted : this.createSessionId();
-    const signedToken = this.createSignedToken(key, sessionId, expiresAtMs);
+    const nowIso = new Date(nowMs).toISOString();
+    const existing = this.sessions.get(key);
+
+    if (opts.preserveIfValid && opts.providedTokenOrId) {
+      const verified = this.verifySignedSessionToken(
+        key,
+        opts.providedTokenOrId,
+        nowMs,
+        env
+      );
+      if (verified.ok) {
+        const dbMatches =
+          !opts.dbSession?.sessionId ||
+          opts.dbSession.sessionId === verified.data.sid;
+        const dbExpired =
+          opts.dbSession?.expiresAt &&
+          Number.isFinite(Date.parse(opts.dbSession.expiresAt)) &&
+          Date.parse(opts.dbSession.expiresAt) <= nowMs;
+
+        if (dbMatches && !dbExpired) {
+          if (existing && existing.sessionId === verified.data.sid && existing.expiresAtMs > nowMs) {
+            existing.lastSeenAt = nowIso;
+            return { ...existing, preserved: true };
+          }
+          if (existing === undefined && opts.dbSession?.sessionId === verified.data.sid) {
+            const hydrated: ActiveSessionRecord = {
+              userId: key,
+              sessionId: verified.data.sid,
+              token: verified.data.token,
+              createdAt: nowIso,
+              claimedAt: nowIso,
+              lastSeenAt: nowIso,
+              expiresAt: opts.dbSession.expiresAt || new Date(verified.data.expMs).toISOString(),
+              expiresAtMs: verified.data.expMs,
+              ...(opts.deviceLabel ? { deviceLabel: opts.deviceLabel } : {}),
+            };
+            this.sessions.set(key, hydrated);
+            return { ...hydrated, preserved: true };
+          }
+        }
+      }
+    }
+
+    const ttlMs = resolveSessionTtlSeconds(env) * 1000;
+    const expiresAtMs = nowMs + ttlMs;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+
+    let sessionId = this.createSessionId();
+    if (
+      typeof opts.providedTokenOrId === 'string' &&
+      opts.providedTokenOrId.trim().length >= 16 &&
+      opts.providedTokenOrId.trim().length <= 64 &&
+      /^[A-Za-z0-9_-]+$/.test(opts.providedTokenOrId.trim()) &&
+      !DUMMY_SESSION_IDS.has(opts.providedTokenOrId.trim().toLowerCase())
+    ) {
+      sessionId = opts.providedTokenOrId.trim();
+    }
+
+    const token = this.signSessionToken(key, sessionId, expiresAtMs, env);
     const record: ActiveSessionRecord = {
       userId: key,
       sessionId,
-      signedToken,
-      createdAt: now,
-      claimedAt: now,
-      lastSeenAt: now,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      ...(deviceLabel ? { deviceLabel } : {}),
+      token,
+      createdAt: nowIso,
+      claimedAt: nowIso,
+      lastSeenAt: nowIso,
+      expiresAt,
+      expiresAtMs,
+      ...(opts.deviceLabel ? { deviceLabel: opts.deviceLabel } : {}),
     };
     // Atomic replacement: previous device sessionId is invalidated immediately.
     this.sessions.set(key, record);
-    return record;
+    return { ...record, preserved: false };
   }
 
   public claimSession(
     userId: string,
-    providedSessionId?: string,
+    optsOrSid?: string | ClaimSessionOptions | null,
     deviceLabel = '',
-    ttlMs: number = DEFAULT_SESSION_TTL_MS
-  ): ActiveSessionRecord {
-    return this.activateSession(userId, providedSessionId, deviceLabel, ttlMs);
+    env?: Record<string, string | undefined>
+  ): ActiveSessionRecord & { preserved?: boolean } {
+    return this.activateSession(userId, optsOrSid, deviceLabel, env);
   }
 
-  public verifyOrBindSession(
+  public verifySession(
     userId: string,
-    presentedSessionId?: string | null,
-    nowMs: number = Date.now()
-  ):
-    | { ok: true; sessionId: string }
-    | { ok: false; code: 'SESSION_REQUIRED' | 'SESSION_SUPERSEDED' | 'SESSION_EXPIRED' | 'INVALID_SIGNATURE'; message: string } {
+    presentedToken?: string | null,
+    options?: {
+      dbSessionId?: string | null;
+      dbExpiresAt?: string | null;
+      dbUnavailable?: boolean;
+      nowMs?: number;
+      env?: Record<string, string | undefined>;
+    }
+  ): SessionVerificationResult {
     const key = this.normalizeUserKey(userId);
     if (!key) {
       return {
@@ -159,31 +311,89 @@ export class SingleActiveSessionManager {
       };
     }
 
-    const parsed = this.extractRawSessionId(key, presentedSessionId);
-    if (!parsed.ok) {
-      if (parsed.errorCode === 'SESSION_EXPIRED') {
+    const nowMs = options?.nowMs ?? Date.now();
+    const tokenCheck = this.verifySignedSessionToken(
+      key,
+      presentedToken,
+      nowMs,
+      options?.env
+    );
+    if (!tokenCheck.ok) {
+      return tokenCheck;
+    }
+
+    const { sid, expMs, token } = tokenCheck.data;
+
+    if (options?.dbSessionId) {
+      if (options.dbExpiresAt) {
+        const dbExpMs = Date.parse(options.dbExpiresAt);
+        if (Number.isFinite(dbExpMs) && nowMs >= dbExpMs) {
+          this.sessions.delete(key);
+          return {
+            ok: false,
+            code: 'SESSION_EXPIRED',
+            message: 'Sua sessão expirou por segurança. Faça login novamente.',
+          };
+        }
+      }
+
+      if (options.dbSessionId !== sid) {
+        // Hydrate in-memory pointer from DB authoritative active session
+        this.sessions.set(key, {
+          userId: key,
+          sessionId: options.dbSessionId,
+          token: '',
+          createdAt: new Date(nowMs).toISOString(),
+          claimedAt: new Date(nowMs).toISOString(),
+          lastSeenAt: new Date(nowMs).toISOString(),
+          expiresAt:
+            options.dbExpiresAt ||
+            new Date(nowMs + resolveSessionTtlSeconds(options?.env) * 1000).toISOString(),
+          expiresAtMs: options.dbExpiresAt
+            ? Date.parse(options.dbExpiresAt) || nowMs + 86400_000
+            : nowMs + 86400_000,
+        });
         return {
           ok: false,
-          code: 'SESSION_EXPIRED',
-          message: 'Sua sessão expirou por segurança. Faça login novamente para continuar.',
+          code: 'SESSION_SUPERSEDED',
+          message:
+            'Sua conta entrou em outro dispositivo ou navegador. Apenas 1 sessão simultânea é permitida; faça login novamente aqui para continuar.',
         };
       }
-      if (parsed.errorCode === 'INVALID_SIGNATURE') {
-        return {
-          ok: false,
-          code: 'INVALID_SIGNATURE',
-          message: 'Assinatura do token de sessão inválida. Faça login novamente.',
-        };
-      }
-      return {
-        ok: false,
-        code: 'SESSION_REQUIRED',
-        message: 'Identificador de sessão ativa obrigatório.',
-      };
     }
 
     const existing = this.sessions.get(key);
-    if (existing && Date.parse(existing.expiresAt) <= nowMs) {
+    if (!existing) {
+      // On cold-start, ONLY restore memory if DB explicitly confirms this exact sid is the active session.
+      if (options?.dbSessionId && options.dbSessionId === sid) {
+        const hydrated: ActiveSessionRecord = {
+          userId: key,
+          sessionId: sid,
+          token,
+          createdAt: new Date(nowMs).toISOString(),
+          claimedAt: new Date(nowMs).toISOString(),
+          lastSeenAt: new Date(nowMs).toISOString(),
+          expiresAt: options.dbExpiresAt || new Date(expMs).toISOString(),
+          expiresAtMs: expMs,
+        };
+        this.sessions.set(key, hydrated);
+        return {
+          ok: true,
+          sessionId: sid,
+          token,
+          expiresAt: hydrated.expiresAt,
+        };
+      }
+
+      return {
+        ok: false,
+        code: 'SESSION_REQUIRED',
+        message:
+          'Nenhuma sessão ativa registrada para esta conta. Faça login novamente para continuar.',
+      };
+    }
+
+    if (existing.expiresAtMs <= nowMs) {
       this.sessions.delete(key);
       return {
         ok: false,
@@ -192,12 +402,7 @@ export class SingleActiveSessionManager {
       };
     }
 
-    if (!existing) {
-      const bound = this.activateSession(key, parsed.sessionId);
-      return { ok: true, sessionId: bound.sessionId };
-    }
-
-    if (existing.sessionId !== parsed.sessionId) {
+    if (existing.sessionId !== sid) {
       return {
         ok: false,
         code: 'SESSION_SUPERSEDED',
@@ -207,30 +412,47 @@ export class SingleActiveSessionManager {
     }
 
     existing.lastSeenAt = new Date(nowMs).toISOString();
-    return { ok: true, sessionId: existing.sessionId };
+    return {
+      ok: true,
+      sessionId: existing.sessionId,
+      token,
+      expiresAt: existing.expiresAt,
+    };
   }
 
-  public verifySession(userId: string, presentedSessionId?: string | null) {
-    return this.verifyOrBindSession(userId, presentedSessionId);
-  }
-
-  public revokeSession(userId: string, sessionId?: string | null): void {
+  public revokeSession(
+    userId: string,
+    presentedTokenOrSid?: string | null,
+    env?: Record<string, string | undefined>
+  ): { cleared: boolean; sessionId?: string } {
     const key = this.normalizeUserKey(userId);
-    if (!key) return;
-    if (!sessionId) {
+    if (!key) return { cleared: false };
+    if (!presentedTokenOrSid) {
       this.sessions.delete(key);
-      return;
+      return { cleared: true };
     }
-    const parsed = this.extractRawSessionId(key, sessionId);
-    const cleanTarget = parsed.ok ? parsed.sessionId : String(sessionId).trim();
+
+    const trimmed = String(presentedTokenOrSid).trim();
+    const verified = this.verifySignedSessionToken(key, trimmed, Date.now(), env);
+    const targetSid = verified.ok ? verified.data.sid : null;
+    if (!targetSid) {
+      return { cleared: false };
+    }
+
     const existing = this.sessions.get(key);
-    if (existing && existing.sessionId === cleanTarget) {
+    if (!existing || existing.sessionId === targetSid) {
       this.sessions.delete(key);
+      return { cleared: true, sessionId: targetSid };
     }
+    return { cleared: false };
   }
 
-  public clearSession(userId: string, sessionId?: string | null): void {
-    this.revokeSession(userId, sessionId);
+  public clearSession(
+    userId: string,
+    presentedTokenOrSid?: string | null,
+    env?: Record<string, string | undefined>
+  ): { cleared: boolean; sessionId?: string } {
+    return this.revokeSession(userId, presentedTokenOrSid, env);
   }
 
   public getActiveSession(userId: string): ActiveSessionRecord | null {
@@ -247,4 +469,3 @@ export class SingleActiveSessionManager {
 }
 
 export const singleSessionManager = new SingleActiveSessionManager();
-

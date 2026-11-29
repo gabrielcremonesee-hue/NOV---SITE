@@ -50,11 +50,9 @@ import {
   clearProfile,
   digitsOnly,
   formatBirthDate,
-  formatCep,
   formatCpf,
   formatDdd,
   formatPhone,
-  formatUf,
   loadProfile,
   ProfileFormValues,
   ProfileValidationErrors,
@@ -79,11 +77,14 @@ import {
 } from './utils/supabase/profileSync';
 import {
   checkWorkAnswerOnServer,
+  claimActiveServerSession,
   downloadCertificatePdfBlob,
   fetchAdminTelemetry,
   fetchProtectedCourseContent,
   fetchSanitizedAssessmentQuestions,
   fetchWorkspaceState,
+  getClientSessionOwner,
+  getOrCreateClientSessionId,
   hydrateCourseStateFromWorkspace,
   issueOrFetchCertificate,
   logoutServerSession,
@@ -93,6 +94,7 @@ import {
   ServerCertificateRecord,
   submitAssessmentToServer,
   syncModuleProgressToServer,
+  validateCouponOnServer,
   WorkspaceHydrationResponse,
 } from './utils/supabase/courseSync';
 import { pushToast, toast, ToastVariant } from './utils/toast';
@@ -112,7 +114,6 @@ import {
   PaymentUiStatus,
   requestAsaasChargeCheckout,
   subscribePaymentCheckout,
-  validatePaymentCouponOnServer,
 } from './utils/paymentCheckout';
 import { renderPaymentsPage } from './components/paymentsView';
 import { createElement } from 'react';
@@ -184,7 +185,7 @@ import {
 import { AppliedPaymentCouponView } from './components/paymentsView';
 import { listAvailablePtBrVoices, previewChefVoice } from './utils/audio';
 import { createStoredProfile } from './utils/profile';
-import { buildPrintableContractText, SUPPLIER_IDENTITY } from './config/legalConfig';
+import { buildPrintableContractText, getLegalDocumentVersions, SUPPLIER_IDENTITY } from './config/legalConfig';
 
 interface WineProfile {
   id: string;
@@ -396,16 +397,26 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   let copiedPixCode = false;
   let copyPixResetTimer: number | null = null;
   let activeOrderId: string | null = null;
+  let activePaymentAttemptKey: string | null = null;
   let activePaymentCharge: AsaasChargeResponsePayment | null = paymentCheckoutState.lastPayment;
   let paymentPollTimer: number | null = null;
   let sessionBillingCustomer: CheckoutCustomerPayload | null = null;
   let adminAuditRoot: Root | null = null;
 
+  function resolveCheckoutAttemptKey(): string {
+    if (!activePaymentAttemptKey) {
+      activePaymentAttemptKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `chk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    return activePaymentAttemptKey;
+  }
+
   // Phase 1 Admin Control Center & Coupon Checkout state
   let paymentCouponInput = '';
   let appliedPaymentCoupon: AppliedPaymentCouponView | null = null;
   let paymentCouponFeedback: { ok: boolean; message: string } | null = null;
-  let paymentCheckoutIdempotencyKey: string | null = null;
   let adminActiveTab: AdminTabId = 'overview';
   let adminMobileMenuOpen = false;
   let adminCouponDraft: AdminCouponDraftView = {
@@ -636,13 +647,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       age: profile?.age ? String(profile.age) : '',
       ddd: profile?.ddd || '',
       phone: profile?.phone || '',
-      cep: profile?.cep ? formatCep(profile.cep) : '',
-      street: profile?.street || '',
-      streetNumber: profile?.streetNumber || '',
-      complement: profile?.complement || '',
-      neighborhood: profile?.neighborhood || '',
-      city: profile?.city || '',
-      state: profile?.state ? formatUf(profile.state) : '',
       password: '',
       confirmPassword: '',
       acceptTerms: Boolean(profile),
@@ -3446,9 +3450,16 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
             <strong>Direito de Arrependimento (Art. 49 do CDC — 7 dias)</strong>
             <p>Nos termos do Art. 49 do Código de Defesa do Consumidor e Art. 5º do Decreto 7.962/2013, você pode desistir da contratação em até 7 dias corridos com revogação do acesso e restituição integral.</p>
             ${
-              withdrawalOrderId
-                ? `<button type="button" class="btn btn-outline-dark" data-action="request-withdrawal" data-order-id="${esc(withdrawalOrderId)}">Solicitar Arrependimento (Art. 49 CDC · Pedido ${esc(withdrawalOrderId)})</button>`
-                : `<small>Nenhum pedido ativo elegível localizado no momento. Atendimento oficial: <a href="mailto:${esc(SUPPLIER_IDENTITY.officialEmail)}">${esc(SUPPLIER_IDENTITY.officialEmail)}</a>.</small>`
+              isSupabase && paymentSummary.latestWithdrawal
+                ? paymentSummary.latestWithdrawal.status === 'refunded'
+                  ? `<small>Estorno confirmado${paymentSummary.latestWithdrawal.protocolCode ? ` · Protocolo <strong>${esc(paymentSummary.latestWithdrawal.protocolCode)}</strong>` : ''}. Atendimento: <a href="mailto:${esc(SUPPLIER_IDENTITY.officialEmail)}">${esc(SUPPLIER_IDENTITY.officialEmail)}</a>.</small>`
+                  : paymentSummary.latestWithdrawal.status === 'refund_failed' && activeOrderId
+                    ? `<p style="color:#8c1118;margin:4px 0 8px 0;">Estorno com falha temporária${paymentSummary.latestWithdrawal.protocolCode ? ` (Protocolo ${esc(paymentSummary.latestWithdrawal.protocolCode)})` : ''}. Você pode retentar o processamento agora.</p>
+                       <button type="button" class="btn btn-outline-dark" data-action="request-withdrawal" data-order-id="${esc(activeOrderId)}">Retentar Estorno (Protocolo ${esc(paymentSummary.latestWithdrawal.protocolCode || activeOrderId)})</button>`
+                    : `<small>Arrependimento registrado e em processamento${paymentSummary.latestWithdrawal.protocolCode ? ` · Protocolo <strong>${esc(paymentSummary.latestWithdrawal.protocolCode)}</strong>` : ''}. Dúvidas: <a href="mailto:${esc(SUPPLIER_IDENTITY.officialEmail)}">${esc(SUPPLIER_IDENTITY.officialEmail)}</a>.</small>`
+                : withdrawalOrderId
+                  ? `<button type="button" class="btn btn-outline-dark" data-action="request-withdrawal" data-order-id="${esc(withdrawalOrderId)}">Solicitar Arrependimento (Art. 49 CDC · Pedido ${esc(withdrawalOrderId)})</button>`
+                  : `<small>Nenhum pedido ativo elegível localizado no momento. Atendimento oficial: <a href="mailto:${esc(SUPPLIER_IDENTITY.officialEmail)}">${esc(SUPPLIER_IDENTITY.officialEmail)}</a>.</small>`
             }
           </div>
 
@@ -5347,6 +5358,14 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
   async function hydrateAuthenticatedWorkspace(): Promise<WorkspaceHydrationResponse | null> {
     if (!isSupabaseConfigured()) return null;
+    if (!PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED) {
+      const currentSid = getOrCreateClientSessionId();
+      const owner = getClientSessionOwner();
+      const targetUid = userProfile?.supabaseUserId || userProfile?.id;
+      if (!currentSid.startsWith('fv1.') || (targetUid && owner !== targetUid)) {
+        await claimActiveServerSession({ forceNew: false, userId: targetUid }).catch(() => false);
+      }
+    }
     const ws = await fetchWorkspaceState();
     if (!ws) return null;
     workspaceData = ws;
@@ -5438,12 +5457,11 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     const prefillCpf = sessionBillingCustomer?.cpfCnpj
       ? formatCpf(sessionBillingCustomer.cpfCnpj)
       : '';
-    const isProductionEnv = paymentSummary.environment === 'production';
 
     openModal(`<div class="modal-backdrop">
       <section class="modal" role="dialog" aria-modal="true" aria-labelledby="billing-customer-title">
         <button type="button" class="modal-close" data-action="close-modal" aria-label="Fechar">×</button>
-        <span class="eyebrow">${isProductionEnv ? 'ASAAS PRODUÇÃO · IDENTIFICAÇÃO DO COMPRADOR' : 'ASAAS SANDBOX · IDENTIFICAÇÃO DO COMPRADOR'}</span>
+        <span class="eyebrow">ASAAS SANDBOX · IDENTIFICAÇÃO DO COMPRADOR</span>
         <h2 id="billing-customer-title">Confirme seu CPF para emissão</h2>
         <p>${esc(subtitle)}</p>
         <form id="billing-customer-form" style="display:grid;gap:12px;margin-top:14px;">
@@ -5514,61 +5532,11 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         return;
       }
 
-      const resolvedPostalCode = digitsOnly(
-        sessionBillingCustomer?.postalCode ||
-          paymentSummary.customerProfile?.cep ||
-          userProfile?.cep ||
-          ''
-      );
-      const resolvedStreet = (
-        sessionBillingCustomer?.address ||
-        paymentSummary.customerProfile?.street ||
-        userProfile?.street ||
-        ''
-      ).trim();
-      const resolvedStreetNumber = (
-        sessionBillingCustomer?.addressNumber ||
-        paymentSummary.customerProfile?.streetNumber ||
-        userProfile?.streetNumber ||
-        ''
-      ).trim();
-      const resolvedComplement = (
-        sessionBillingCustomer?.complement ||
-        paymentSummary.customerProfile?.complement ||
-        userProfile?.complement ||
-        ''
-      ).trim();
-      const resolvedProvince = (
-        sessionBillingCustomer?.province ||
-        paymentSummary.customerProfile?.neighborhood ||
-        userProfile?.neighborhood ||
-        ''
-      ).trim();
-      const resolvedCity = (
-        sessionBillingCustomer?.city ||
-        paymentSummary.customerProfile?.city ||
-        userProfile?.city ||
-        ''
-      ).trim();
-      const resolvedState = formatUf(
-        sessionBillingCustomer?.state ||
-          paymentSummary.customerProfile?.state ||
-          userProfile?.state ||
-          ''
-      );
-
       const payload: CheckoutCustomerPayload = {
         name: nameVal,
         email: emailVal,
         cpfCnpj: cpfDigits,
         ...(phoneDigits ? { mobilePhone: phoneDigits } : {}),
-        ...(resolvedPostalCode.length === 8 ? { postalCode: resolvedPostalCode } : {}),
-        ...(resolvedStreet ? { address: resolvedStreet } : {}),
-        ...(resolvedStreetNumber ? { addressNumber: resolvedStreetNumber } : {}),
-        ...(resolvedComplement ? { complement: resolvedComplement } : {}),
-        ...(resolvedProvince ? { province: resolvedProvince } : {}),
-        ...(resolvedCity ? { city: resolvedCity } : {}),
-        ...(resolvedState ? { state: resolvedState } : {}),
       };
       sessionBillingCustomer = payload;
       closeModal();
@@ -5633,7 +5601,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       openModal(`<div class="modal-backdrop">
         <section class="modal" role="dialog" aria-modal="true" aria-labelledby="asaas-charge-title">
           <button type="button" class="modal-close" data-action="close-modal" aria-label="Fechar">×</button>
-          <span class="eyebrow">${isSandbox ? 'ASAAS SANDBOX · PAGAMENTO GERADO' : 'ASAAS PRODUÇÃO · PAGAMENTO GERADO'}</span>
+          <span class="eyebrow">${isSandbox ? 'ASAAS SANDBOX · PAGAMENTO GERADO' : 'ASAAS · PAGAMENTO GERADO'}</span>
           <h2 id="asaas-charge-title">Cobrança criada com sucesso</h2>
           <p><strong>${esc(params.courseTitle)}</strong> · Valor: <strong>${esc(formattedVal)}</strong> · Status: <strong>${esc(p.status)}</strong></p>
           ${pixQrHtml || pixPayloadHtml ? `<div class="payment-pix-box">${pixQrHtml}${pixPayloadHtml}</div>` : ''}
@@ -5988,45 +5956,52 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     copiedPixCode = false;
     render();
 
-    if (!paymentCheckoutIdempotencyKey) {
-      paymentCheckoutIdempotencyKey =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `chk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    }
+    const legalVersions = getLegalDocumentVersions();
+    void recordLegalAcceptance({
+      acceptanceKind: 'checkout',
+      courseSlug: paymentSummary.courseSlug || 'massas-italianas',
+      termsVersion: legalVersions.termsVersion,
+      privacyVersion: legalVersions.privacyVersion,
+      preContractAccepted: true,
+      source: 'payments-page',
+    });
 
+    const idempotencyKey = resolveCheckoutAttemptKey();
     const outcome = await requestAsaasChargeCheckout({
       courseId: paymentSummary.courseId || 'italiana',
       courseSlug: paymentSummary.courseSlug || 'massas-italianas',
       courseTitle: paymentSummary.courseTitle || 'Curso de Massas',
       billingType,
+      idempotencyKey,
       ...(appliedPaymentCoupon?.code ? { couponCode: appliedPaymentCoupon.code } : {}),
-      idempotencyKey: paymentCheckoutIdempotencyKey,
+      ...(method === 'CARD' && cardHolderNameInput.trim()
+        ? { cardHolderName: cardHolderNameInput.trim() }
+        : {}),
       ...(sessionBillingCustomer ? { customer: sessionBillingCustomer } : {}),
     });
 
     if (outcome.reason === 'already_processing') return;
 
     if (outcome.ok && outcome.freeEnrollmentByCoupon) {
-      paymentCheckoutIdempotencyKey = null;
+      activePaymentAttemptKey = null;
       activeOrderId = outcome.orderId ?? activeOrderId;
       paymentSummary = {
         ...paymentSummary,
-        ...(outcome.environment ? { environment: outcome.environment } : {}),
-        ...(outcome.capabilities ? { capabilities: outcome.capabilities } : {}),
         isEnrolled: true,
+        latestOrderId: activeOrderId,
         latestOrderStatus: 'paid',
       };
       paymentsUiStatus = 'approved';
-      paymentsStatusMessage = `Cupom promocional 100% (#${appliedPaymentCoupon?.code || ''}) confirmado! Sua matrícula no ${paymentSummary.courseTitle} foi liberada.`;
-      stopPaymentPollTimer();
-      toast.success('Matrícula liberada!', 'Cupom 100% validado no servidor e acesso ativado.');
+      paymentsStatusMessage =
+        `Cupom ${appliedPaymentCoupon?.code || ''} validado no servidor! Seu acesso ao ${paymentSummary.courseTitle} e à Biblioteca Interativa foi liberado.`;
+      toast.success('Matrícula liberada com cupom 100%!', 'Seu acesso já está ativo.');
+      void hydrateAuthenticatedWorkspace();
       render();
       return;
     }
 
     if (outcome.ok && outcome.payment) {
-      paymentCheckoutIdempotencyKey = null;
+      activePaymentAttemptKey = null;
       const chargeIsSandbox = (outcome.environment || paymentSummary.environment) === 'sandbox';
       const chargeProviderLabel = chargeIsSandbox ? 'Asaas Sandbox' : 'Asaas';
       if (outcome.environment) {
@@ -6194,14 +6169,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           email: acc.email,
           ddd: acc.ddd,
           phone: acc.phone,
-          cep: acc.cep,
-          street: acc.street,
-          streetNumber: acc.streetNumber,
-          complement: acc.complement,
-          neighborhood: acc.neighborhood,
-          city: acc.city,
-          state: acc.state,
-          fullAddress: acc.fullAddress,
           promoWhatsapp: acc.promoWhatsapp,
           promoEmail: acc.promoEmail,
           createdAt: acc.createdAt,
@@ -6873,30 +6840,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
               splitErr.classList.toggle('is-visible', Boolean(nextSplit));
             }
           }
-          if (field === 'cep' || field === 'city' || field === 'state') {
-            const addrTopErr = profileForm.querySelector<HTMLElement>('[data-error-split-address-top]');
-            const nextAddrTop = profileErrors.cep || profileErrors.city || profileErrors.state || '';
-            if (addrTopErr) {
-              addrTopErr.textContent = nextAddrTop;
-              addrTopErr.classList.toggle('is-visible', Boolean(nextAddrTop));
-            }
-          }
-          if (field === 'street' || field === 'streetNumber') {
-            const addrStreetErr = profileForm.querySelector<HTMLElement>('[data-error-split-address-street]');
-            const nextAddrStreet = profileErrors.street || profileErrors.streetNumber || '';
-            if (addrStreetErr) {
-              addrStreetErr.textContent = nextAddrStreet;
-              addrStreetErr.classList.toggle('is-visible', Boolean(nextAddrStreet));
-            }
-          }
-          if (field === 'neighborhood' || field === 'complement') {
-            const addrExtraErr = profileForm.querySelector<HTMLElement>('[data-error-split-address-extra]');
-            const nextAddrExtra = profileErrors.neighborhood || profileErrors.complement || '';
-            if (addrExtraErr) {
-              addrExtraErr.textContent = nextAddrExtra;
-              addrExtraErr.classList.toggle('is-visible', Boolean(nextAddrExtra));
-            }
-          }
           const inputEl = profileForm.querySelector<HTMLElement>(`[name="${field}"]`);
           inputEl?.closest('.cadastro-pill')?.classList.remove('has-error');
           if (field === 'acceptTerms') {
@@ -6942,26 +6885,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           target.value = formatted;
           profileDraft.phone = formatted;
           clearInlineError('phone');
-        } else if (name === 'cep') {
-          const formatted = formatCep(target.value);
-          target.value = formatted;
-          profileDraft.cep = formatted;
-          clearInlineError('cep');
-        } else if (name === 'street') {
-          profileDraft.street = target.value;
-          clearInlineError('street');
-        } else if (name === 'streetNumber') {
-          profileDraft.streetNumber = target.value;
-          clearInlineError('streetNumber');
-        } else if (name === 'complement') {
-          profileDraft.complement = target.value;
-          clearInlineError('complement');
-        } else if (name === 'neighborhood') {
-          profileDraft.neighborhood = target.value;
-          clearInlineError('neighborhood');
-        } else if (name === 'city') {
-          profileDraft.city = target.value;
-          clearInlineError('city');
         } else if (name === 'fullName') {
           profileDraft.fullName = target.value;
           clearInlineError('fullName');
@@ -7005,9 +6928,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         if (name === 'age') {
           profileDraft.age = target.value;
           clearInlineError('age');
-        } else if (name === 'state') {
-          profileDraft.state = formatUf(target.value);
-          clearInlineError('state');
         } else if (name === 'acceptTerms' && target instanceof HTMLInputElement) {
           profileDraft.acceptTerms = target.checked;
           clearInlineError('acceptTerms');
@@ -7523,43 +7443,32 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       portalMenuOpen = false;
       go('home');
     } else if (a === 'open-library') {
-      const hadOpenMenu = accountMenuOpen || cuisinesMenuOpen || portalMenuOpen;
       accountMenuOpen = false;
       cuisinesMenuOpen = false;
       portalMenuOpen = false;
-      if (hadOpenMenu) render();
       switchEnvironment('library');
     } else if (a === 'home') go('home');
     else if (a === 'payments') {
       go('payments');
       void hydratePaymentsSummary(true);
     } else if (a === 'apply-coupon') {
+      activePaymentAttemptKey = null;
       const code = normalizeCouponCode(paymentCouponInput);
-      paymentCheckoutIdempotencyKey = null;
-      if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
-        const coupons = listProvisionalCoupons();
-        const validation = validateCouponForCourse(code, coupons, paymentSummary.courseSlug);
-        if (!validation.ok || !validation.coupon) {
+      if (!PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED) {
+        if (!isAuthenticatedUser() || userProfile?.authSource !== 'supabase') {
           appliedPaymentCoupon = null;
-          paymentCouponFeedback = { ok: false, message: validation.message };
-          toast.warning('Cupom inválido', validation.message);
-        } else {
-          const disc = applyCouponDiscount(paymentSummary.priceCents, validation.coupon.discountPercent);
-          appliedPaymentCoupon = {
-            code: validation.coupon.code,
-            discountPercent: validation.coupon.discountPercent,
-            discountCents: disc.discountCents,
-            totalCents: disc.totalCents,
-            isFree: disc.isFree,
+          paymentCouponFeedback = {
+            ok: false,
+            message: 'Entre na sua conta para validar o cupom no servidor.',
           };
-          paymentCouponFeedback = { ok: true, message: validation.message };
-          toast.success('Cupom aplicado!', validation.message);
+          toast.warning('Login necessário', 'Entre na sua conta antes de aplicar um cupom.');
+          render();
+          return;
         }
+        paymentCouponFeedback = { ok: true, message: 'Validando cupom no servidor...' };
         render();
-      } else {
-        void (async () => {
-          const srvRes = await validatePaymentCouponOnServer(code, paymentSummary.courseSlug);
-          if (!srvRes.ok) {
+        void validateCouponOnServer(code, paymentSummary.courseSlug).then((srvRes) => {
+          if (!srvRes.ok || !srvRes.code) {
             appliedPaymentCoupon = null;
             paymentCouponFeedback = {
               ok: false,
@@ -7567,26 +7476,48 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
             };
             toast.warning('Cupom inválido', paymentCouponFeedback.message);
           } else {
-            const pct = srvRes.discountPercent ?? 0;
-            const msg = `Cupom #${srvRes.code || code} (${pct}% OFF) validado no servidor.`;
             appliedPaymentCoupon = {
-              code: srvRes.code || code,
-              discountPercent: pct,
-              discountCents: srvRes.discountCents ?? 0,
+              code: srvRes.code,
+              discountPercent: srvRes.discountPercent || 0,
+              discountCents: srvRes.discountCents || 0,
               totalCents: srvRes.totalCents ?? paymentSummary.priceCents,
               isFree: Boolean(srvRes.isFree),
             };
-            paymentCouponFeedback = { ok: true, message: msg };
-            toast.success('Cupom aplicado!', msg);
+            paymentCouponFeedback = {
+              ok: true,
+              message: `Cupom ${srvRes.code} (${srvRes.discountPercent}% OFF) validado pelo servidor!`,
+            };
+            toast.success('Cupom aplicado!', paymentCouponFeedback.message);
           }
           render();
-        })();
+        });
+        return;
       }
+
+      const coupons = listProvisionalCoupons();
+      const validation = validateCouponForCourse(code, coupons, paymentSummary.courseSlug);
+      if (!validation.ok || !validation.coupon) {
+        appliedPaymentCoupon = null;
+        paymentCouponFeedback = { ok: false, message: validation.message };
+        toast.warning('Cupom inválido', validation.message);
+      } else {
+        const disc = applyCouponDiscount(paymentSummary.priceCents, validation.coupon.discountPercent);
+        appliedPaymentCoupon = {
+          code: validation.coupon.code,
+          discountPercent: validation.coupon.discountPercent,
+          discountCents: disc.discountCents,
+          totalCents: disc.totalCents,
+          isFree: disc.isFree,
+        };
+        paymentCouponFeedback = { ok: true, message: validation.message };
+        toast.success('Cupom aplicado!', validation.message);
+      }
+      render();
     } else if (a === 'remove-coupon') {
+      activePaymentAttemptKey = null;
       appliedPaymentCoupon = null;
       paymentCouponInput = '';
       paymentCouponFeedback = null;
-      paymentCheckoutIdempotencyKey = null;
       render();
     } else if (a === 'enable-admin-preview') {
       setPhase1AdminPreviewEnabled(true);
@@ -7655,6 +7586,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       triggerBlobDownload(blob, `fervec-relatorio-fase1-${Date.now()}.json`);
       toast.success('Relatório JSON local exportado!');
     } else if (a === 'select-payment-method') {
+      activePaymentAttemptKey = null;
       const nextMethod = (b.dataset.method || 'PIX') as PaymentMethodChoice;
       selectedPaymentMethod = nextMethod;
       copiedPixCode = false;
@@ -7709,15 +7641,40 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         if (!PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED && userProfile?.authSource === 'supabase') {
           const res = await requestOrderWithdrawal(orderId);
           if (!res.ok) {
+            if (res.code === 'ALREADY_REQUESTED' && res.protocolCode) {
+              paymentSummary = {
+                ...paymentSummary,
+                latestWithdrawal: {
+                  protocolCode: res.protocolCode,
+                  status: res.withdrawalStatus || 'approved_refund_pending',
+                  requestedAt: null,
+                  processedAt: null,
+                  refundProviderStatus: res.refundProviderStatus ?? null,
+                },
+              };
+              render();
+            }
             toast.error('Arrependimento não processado', res.message || 'Tente novamente ou contate fervecrgastronomia@gmail.com.');
             return;
           }
+          const resolvedWStatus = res.withdrawalStatus || 'approved_refund_pending';
           paymentSummary = {
             ...paymentSummary,
             isEnrolled: false,
-            latestOrderStatus: 'refund_requested',
+            latestOrderStatus: res.status || 'refund_requested',
+            latestWithdrawal: {
+              protocolCode: res.protocolCode ?? null,
+              status: resolvedWStatus,
+              requestedAt: new Date().toISOString(),
+              processedAt: resolvedWStatus === 'refunded' ? new Date().toISOString() : null,
+              refundProviderStatus: res.refundProviderStatus ?? null,
+            },
           };
-          toast.success('Solicitação registrada (Art. 49 CDC)', res.message || 'Pedido cancelado dentro do prazo legal.');
+          if (resolvedWStatus === 'refund_failed') {
+            toast.warning('Protocolo registrado · Falha no estorno', res.message || 'Tente retentar o estorno em Minha conta.');
+          } else {
+            toast.success('Solicitação registrada (Art. 49 CDC)', res.message || 'Pedido cancelado dentro do prazo legal.');
+          }
           void hydratePaymentsSummary(true);
           render();
           return;
@@ -8222,6 +8179,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       paymentSummaryLoaded = false;
       activePaymentCharge = null;
       activeOrderId = null;
+      activePaymentAttemptKey = null;
       paymentsUiStatus = 'awaiting_selection';
       paymentsStatusMessage = null;
       stopPaymentPollTimer();

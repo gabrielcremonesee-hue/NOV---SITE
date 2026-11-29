@@ -16,24 +16,32 @@ export interface CoursePriceConfirmationStatus {
 }
 
 export interface ProductionLaunchLockStatus {
-  environment: 'production' | 'sandbox';
-  priceConfirmed: boolean;
-  commercialLaunchApproved: boolean;
+  locked: boolean;
+  commercialApproved: boolean;
   legalPendingCleared: boolean;
+  priceConfirmed: boolean;
   addressPending: boolean;
-  productionCheckoutAllowed: boolean;
-  blockers: string[];
+  blockers: Array<{
+    code:
+      | 'PRICE_CONFIRMATION_REQUIRED'
+      | 'COMMERCIAL_APPROVAL_REQUIRED'
+      | 'LEGAL_PENDING_CLEARANCE_REQUIRED'
+      | 'SUPPLIER_ADDRESS_PENDING';
+    envVar?: string;
+    message: string;
+  }>;
+  reasons: string[];
 }
 
-export const OFFICIAL_CONFIRMED_PRICES_CENTS: Record<string, number> = {
+export const OFFICIAL_CONFIRMED_PRICES_CENTS: Readonly<Record<string, number>> = {
+  'massas-italianas': 1290,
+};
+
+const DEFAULT_COURSE_PRICES_CENTS: Record<string, number> = {
   'massas-italianas': 1290,
   'cozinha-francesa': 1990,
   'cozinha-japonesa': 1990,
   'cozinha-brasileira': 1990,
-};
-
-const DEFAULT_COURSE_PRICES_CENTS: Record<string, number> = {
-  ...OFFICIAL_CONFIRMED_PRICES_CENTS,
 };
 
 export function isCoursePriceConfirmedForProduction(
@@ -52,45 +60,54 @@ export function isCoursePriceConfirmedForProduction(
 
 export function evaluateProductionLaunchLock(
   env: Record<string, string | undefined> = typeof process !== 'undefined' ? process.env : {},
-  opts?: { addressPending?: boolean }
+  options?: { addressPending?: boolean }
 ): ProductionLaunchLockStatus {
-  const environment =
-    String(env.ASAAS_ENVIRONMENT ?? 'sandbox').trim().toLowerCase() === 'production'
-      ? 'production'
-      : 'sandbox';
   const priceConfirmed = isCoursePriceConfirmedForProduction(env).confirmed;
-  const commercialLaunchApproved =
-    String(env.FERVEC_COMMERCIAL_LAUNCH_APPROVED ?? 'false').trim().toLowerCase() === 'true';
+  const commercialApproved =
+    String(env.FERVEC_COMMERCIAL_LAUNCH_APPROVED ?? 'false').trim().toLowerCase() === 'true' ||
+    String(env.FERVEC_COMMERCIAL_LAUNCH_APPROVED ?? '').trim() === '1';
   const legalPendingCleared =
-    String(env.FERVEC_LEGAL_PENDING_CLEARED ?? 'false').trim().toLowerCase() === 'true';
-  const addressPending = opts?.addressPending ?? SUPPLIER_IDENTITY.addressPending;
+    String(env.FERVEC_LEGAL_PENDING_CLEARED ?? 'false').trim().toLowerCase() === 'true' ||
+    String(env.FERVEC_LEGAL_PENDING_CLEARED ?? '').trim() === '1';
+  const addressPending = options?.addressPending ?? SUPPLIER_IDENTITY.addressPending;
 
-  const blockers: string[] = [];
+  const blockers: ProductionLaunchLockStatus['blockers'] = [];
   if (!priceConfirmed) {
-    blockers.push('FERVEC_PRICE_CONFIRMED não confirmado (preço oficial R$ 12,90).');
+    blockers.push({
+      code: 'PRICE_CONFIRMATION_REQUIRED',
+      envVar: 'FERVEC_PRICE_CONFIRMED',
+      message: 'FERVEC_PRICE_CONFIRMED não está definido como true.',
+    });
   }
-  if (addressPending) {
-    blockers.push('Endereço físico completo e política de expiração pendentes em legalConfig.');
+  if (!commercialApproved) {
+    blockers.push({
+      code: 'COMMERCIAL_APPROVAL_REQUIRED',
+      envVar: 'FERVEC_COMMERCIAL_LAUNCH_APPROVED',
+      message: 'Abertura comercial em produção bloqueada (FERVEC_COMMERCIAL_LAUNCH_APPROVED=false).',
+    });
   }
   if (!legalPendingCleared) {
-    blockers.push('FERVEC_LEGAL_PENDING_CLEARED=false (pendências jurídicas/contratuais abertas).');
+    blockers.push({
+      code: 'LEGAL_PENDING_CLEARANCE_REQUIRED',
+      envVar: 'FERVEC_LEGAL_PENDING_CLEARED',
+      message: 'Pendências legais obrigatórias não liberadas (FERVEC_LEGAL_PENDING_CLEARED=false).',
+    });
   }
-  if (!commercialLaunchApproved) {
-    blockers.push('FERVEC_COMMERCIAL_LAUNCH_APPROVED=false (abertura comercial pública bloqueada).');
+  if (addressPending) {
+    blockers.push({
+      code: 'SUPPLIER_ADDRESS_PENDING',
+      message: SUPPLIER_IDENTITY.addressDisplay,
+    });
   }
-
-  const productionCheckoutAllowed =
-    environment !== 'production' ||
-    (priceConfirmed && commercialLaunchApproved && legalPendingCleared && !addressPending);
 
   return {
-    environment,
-    priceConfirmed,
-    commercialLaunchApproved,
+    locked: blockers.length > 0,
+    commercialApproved,
     legalPendingCleared,
+    priceConfirmed,
     addressPending,
-    productionCheckoutAllowed,
     blockers,
+    reasons: blockers.map((b) => b.message),
   };
 }
 

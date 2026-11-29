@@ -97,7 +97,9 @@ Deno.serve(async (req: Request) => {
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim();
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
+  const serviceRoleKey =
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
+    Deno.env.get('SUPABASE_SECRET_KEY')?.trim();
   const internalSecret = Deno.env.get('INTERNAL_EMAIL_SECRET')?.trim();
 
   if (!supabaseUrl || !serviceRoleKey) {

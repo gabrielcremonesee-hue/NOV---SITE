@@ -10,9 +10,14 @@ import { singleSessionManager } from './singleSession';
 import { exam } from '../data/courseData';
 
 function sessionHeaders(uid: string, extra: Record<string, string> = {}): Record<string, string> {
+  const active = singleSessionManager.getActiveSession(uid);
+  const token =
+    active && active.token
+      ? active.token
+      : singleSessionManager.claimSession(uid, `sess-${uid}-12345678`, 'TestRunner').token;
   return {
     'x-test-user': uid,
-    'x-fervec-session-id': `sess-${uid}-12345678`,
+    'x-fervec-session-id': token,
     ...extra,
   };
 }
@@ -36,7 +41,6 @@ function createMockSupabaseDb() {
         description: 'Curso de 6 módulos',
         chef_name: 'Chef CREMONESE',
         level: 'Iniciante a intermediário',
-        price_cents: 1290,
       },
       {
         id: frenchCourseId,
@@ -180,7 +184,6 @@ function createMockSupabaseDb() {
     legal_acceptances: [],
     withdrawal_requests: [],
     coupons: [],
-    coupon_redemptions: [],
   };
 
   let idSeq = 1;
@@ -195,7 +198,6 @@ function createMockSupabaseDb() {
       let payloadData: Row | null = null;
 
       function applyRls(rows: Row[]): Row[] {
-        if (userId === '__service__') return rows;
         if (table === 'courses' || table === 'course_modules' || table === 'coupons') return rows;
         if (table === 'profiles') return rows.filter((r) => r.id === userId);
         return rows.filter((r) => r.user_id === userId);
@@ -293,6 +295,7 @@ function createMockSupabaseDb() {
             user_id: userId,
             session_id: String(args.p_session_id || ''),
             device_hint: args.p_device_hint ?? null,
+            expires_at: args.p_expires_at ?? null,
             updated_at: new Date().toISOString(),
           };
           if (idx >= 0) db.user_active_sessions[idx] = row;
@@ -367,28 +370,10 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
             uid === 'revoked-gabriel'
               ? { role: 'developer_admin', fervec_developer: true }
               : {},
-          user_metadata:
-            uid === 'user-addr'
-              ? {
-                  full_name: 'Clara Mendes Oliveira',
-                  birth_date: '12/03/1994',
-                  age: 32,
-                  ddd: '11',
-                  phone: '99111-2222',
-                  postal_code: '01310-100',
-                  street: 'Avenida Paulista',
-                  street_number: '1578',
-                  complement: 'Conjunto 81',
-                  neighborhood: 'Bela Vista',
-                  city: 'São Paulo',
-                  state: 'SP',
-                  full_address: 'Avenida Paulista, 1578 - Conjunto 81 · Bela Vista · São Paulo/SP · CEP 01310-100',
-                }
-              : {},
+          user_metadata: {},
         } as never,
       };
     },
-    getPublicOrServiceClient: () => makeClientForUser('__service__') as never,
   });
 
   const server = http.createServer(app);
@@ -879,7 +864,7 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
     });
     assert.equal(paidContentRes.status, 200);
 
-    // Test 14: Single-session enforcement rejects missing/dummy header (401) & replaced session via DB + memory (409)
+    // Test 14: Single-session enforcement rejects missing/unsigned/forged header (401) & replaced session via DB + memory (409)
     const missingSidRes = await fetch(`${baseUrl}/api/workspace/state`, {
       headers: { 'x-test-user': 'user-unpaid' },
     });
@@ -892,25 +877,42 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
     });
     assert.equal(dummySidRes.status, 401);
 
+    const forgedSidRes = await fetch(`${baseUrl}/api/workspace/state`, {
+      headers: { 'x-test-user': 'user-unpaid', 'x-fervec-session-id': 'sess-user-unpaid-unsigned-forged' },
+    });
+    assert.equal(forgedSidRes.status, 401);
+    const forgedSidJson = (await forgedSidRes.json()) as Record<string, any>;
+    assert.equal(forgedSidJson.code, 'SESSION_INVALID');
+
+    const oldDeviceHeaders = sessionHeaders('user-unpaid');
+
     const claimNewDevice = await fetch(`${baseUrl}/api/session/claim`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-test-user': 'user-unpaid',
-        'x-fervec-session-id': 'sess-new-device-99999',
       },
       body: JSON.stringify({ deviceLabel: 'Second Browser' }),
     });
     assert.equal(claimNewDevice.status, 200);
+    const claimNewJson = (await claimNewDevice.json()) as { ok: boolean; sessionId: string };
+    assert.equal(claimNewJson.ok, true);
+    assert.ok(claimNewJson.sessionId.startsWith('fv1.'));
 
-    // Even after memory cache reset (simulated cold start), DB user_active_sessions rejects old session
+    // Cold-start memory reset: valid new token hydrates safely from DB user_active_sessions, while old token gets 409
     singleSessionManager.resetForTests();
     const kickedOldSidRes = await fetch(`${baseUrl}/api/workspace/state`, {
-      headers: sessionHeaders('user-unpaid'),
+      headers: oldDeviceHeaders,
     });
     assert.equal(kickedOldSidRes.status, 409);
     const kickedJson = (await kickedOldSidRes.json()) as Record<string, any>;
     assert.equal(kickedJson.code, 'SESSION_REPLACED_OTHER_DEVICE');
+
+    // New device signed token succeeds even right after cold-start reset (DB confirms session_id)
+    const coldStartNewDeviceRes = await fetch(`${baseUrl}/api/workspace/state`, {
+      headers: { 'x-test-user': 'user-unpaid', 'x-fervec-session-id': claimNewJson.sessionId },
+    });
+    assert.equal(coldStartNewDeviceRes.status, 200);
 
     // Test 15: Legal acceptance records acceptance_kind & marketing preferences in DB
     const legalRes = await fetch(`${baseUrl}/api/legal/accept`, {
@@ -918,7 +920,7 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
       headers: {
         'Content-Type': 'application/json',
         'x-test-user': 'user-unpaid',
-        'x-fervec-session-id': 'sess-new-device-99999',
+        'x-fervec-session-id': claimNewJson.sessionId,
       },
       body: JSON.stringify({
         courseSlug: 'massas-italianas',
@@ -940,7 +942,7 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
       headers: {
         'Content-Type': 'application/json',
         'x-test-user': 'user-unpaid',
-        'x-fervec-session-id': 'sess-new-device-99999',
+        'x-fervec-session-id': claimNewJson.sessionId,
       },
       body: JSON.stringify({ reason: 'Desistência dentro de 7 dias' }),
     });
@@ -957,7 +959,7 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
       headers: {
         'Content-Type': 'application/json',
         'x-test-user': 'user-unpaid',
-        'x-fervec-session-id': 'sess-new-device-99999',
+        'x-fervec-session-id': claimNewJson.sessionId,
       },
       body: JSON.stringify({ reason: 'Tentativa duplicada' }),
     });
@@ -968,306 +970,9 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
     // Auditability preserved: existing assessment attempts & certificates for Student A untouched
     assert.ok(db.assessment_attempts.some((a) => a.user_id === 'user-a'));
     assert.ok(db.certificates.some((c) => c.user_id === 'user-a'));
-
-    // Test 17: /api/session/claim returns HMAC signedToken & tampered token is rejected with 401 INVALID_SIGNATURE
-    const claimRes = await fetch(`${baseUrl}/api/session/claim`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-test-user': 'user-a',
-      },
-      body: JSON.stringify({ deviceLabel: 'Audit Browser' }),
-    });
-    assert.equal(claimRes.status, 200);
-    const claimJson = (await claimRes.json()) as Record<string, any>;
-    assert.match(claimJson.signedToken || '', /^fv1\./);
-    assert.ok(claimJson.expiresAt);
-
-    const okSignedWs = await fetch(`${baseUrl}/api/workspace/state`, {
-      headers: {
-        'x-test-user': 'user-a',
-        'x-fervec-session-id': claimJson.signedToken,
-      },
-    });
-    assert.equal(okSignedWs.status, 200);
-
-    const tamperedWs = await fetch(`${baseUrl}/api/workspace/state`, {
-      headers: {
-        'x-test-user': 'user-a',
-        'x-fervec-session-id': `${claimJson.signedToken.slice(0, -4)}zzzz`,
-      },
-    });
-    assert.equal(tamperedWs.status, 401);
-    const tamperedJson = (await tamperedWs.json()) as Record<string, any>;
-    assert.equal(tamperedJson.code, 'INVALID_SIGNATURE');
-
-    // Test 18: /api/coupons/validate computes authoritative BRL 12.90 discount and blocks repeat redemption (409)
-    db.coupons.push({
-      id: 'cpn-1',
-      code: '123456',
-      discount_percent: 50,
-      course_scope: 'massas-italianas',
-      max_uses: 10,
-      uses_count: 1,
-      expires_at: null,
-      active: true,
-    });
-    const couponOkRes = await fetch(`${baseUrl}/api/coupons/validate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-test-user': 'user-a',
-        'x-fervec-session-id': claimJson.signedToken,
-      },
-      body: JSON.stringify({ code: '123456', courseSlug: 'massas-italianas' }),
-    });
-    assert.equal(couponOkRes.status, 200);
-    const couponOkJson = (await couponOkRes.json()) as Record<string, any>;
-    assert.equal(couponOkJson.discountPercent, 50);
-    assert.equal(couponOkJson.discountCents, 645);
-    assert.equal(couponOkJson.totalCents, 645);
-    assert.equal(couponOkJson.isFree, false);
-
-    db.coupon_redemptions.push({
-      id: 'red-1',
-      coupon_code: '123456',
-      user_id: 'user-a',
-      course_slug: 'massas-italianas',
-    });
-    const couponDupRes = await fetch(`${baseUrl}/api/coupons/validate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-test-user': 'user-a',
-        'x-fervec-session-id': claimJson.signedToken,
-      },
-      body: JSON.stringify({ code: '123456', courseSlug: 'massas-italianas' }),
-    });
-    assert.equal(couponDupRes.status, 409);
-
-    // Test 19: course-summary & admin telemetry expose launchLock + status returns withdrawal summary
-    const ownerClaimRes = await fetch(`${baseUrl}/api/session/claim`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-test-user': 'owner-email' },
-      body: JSON.stringify({ deviceLabel: 'Admin' }),
-    });
-    const ownerClaimJson = (await ownerClaimRes.json()) as Record<string, any>;
-    const telemetryRes = await fetch(`${baseUrl}/api/admin/telemetry`, {
-      headers: {
-        'x-test-user': 'owner-email',
-        'x-fervec-session-id': ownerClaimJson.signedToken,
-      },
-    });
-    assert.equal(telemetryRes.status, 200);
-    const telemetryJson = (await telemetryRes.json()) as Record<string, any>;
-    assert.equal(typeof telemetryJson.launchLock?.priceConfirmed, 'boolean');
-    assert.equal(telemetryJson.launchLock?.commercialLaunchApproved, false);
-
-    const statusWithWithdrawalRes = await fetch(`${baseUrl}/api/payments/status/11111111-1111-4111-8111-111111111111`, {
-      headers: {
-        'x-test-user': 'user-unpaid',
-        'x-fervec-session-id': 'sess-new-device-99999',
-      },
-    });
-    assert.equal(statusWithWithdrawalRes.status, 200);
-    const statusWithWithdrawal = (await statusWithWithdrawalRes.json()) as Record<string, any>;
-    assert.equal(statusWithWithdrawal.orderStatus, 'refund_requested');
-    assert.equal(statusWithWithdrawal.withdrawal?.protocolCode, withdrawJson.protocolCode);
-
-    // Retry on refund_failed preserves protocolCode and keeps enrollment active when user has another paid order
-    const retryCourseId = '8a3c38ad-d5de-424a-868d-325420b7470b';
-    db.orders.push({
-      id: 'ord-retry-1',
-      user_id: 'user-unpaid',
-      course_id: retryCourseId,
-      status: 'refund_requested',
-      amount_cents: 1290,
-      asaas_payment_id: 'pay_retry_1',
-      paid_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    });
-    db.orders.push({
-      id: 'ord-other-paid',
-      user_id: 'user-unpaid',
-      course_id: retryCourseId,
-      status: 'paid',
-      amount_cents: 1290,
-      asaas_payment_id: 'pay_other_paid',
-      paid_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    });
-    const enrUnpaid = db.student_enrollments.find((e) => e.user_id === 'user-unpaid');
-    if (enrUnpaid) enrUnpaid.status = 'in_progress';
-    db.withdrawal_requests.push({
-      id: 'wr-retry-1',
-      user_id: 'user-unpaid',
-      order_id: 'ord-retry-1',
-      course_id: retryCourseId,
-      status: 'refund_failed',
-      protocol_code: 'ARR-DEADBEEF',
-      requested_at: new Date().toISOString(),
-    });
-    const retryRes = await fetch(`${baseUrl}/api/orders/ord-retry-1/withdraw`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-test-user': 'user-unpaid',
-        'x-fervec-session-id': 'sess-new-device-99999',
-      },
-      body: JSON.stringify({ reason: 'Nova tentativa após falha' }),
-    });
-    assert.equal(retryRes.status, 200);
-    const retryJson = (await retryRes.json()) as Record<string, any>;
-    assert.equal(retryJson.protocolCode, 'ARR-DEADBEEF');
-    assert.equal(enrUnpaid?.status, 'in_progress');
-
-    // Test 20: Public GET /api/certificates/verify/:code checks authenticity without exposing CPF or personal PII
-    const issuedCert = db.certificates.find((c) => c.user_id === 'user-a');
-    assert.ok(issuedCert?.certificate_code);
-    const verifyOkRes = await fetch(`${baseUrl}/api/certificates/verify/${issuedCert.certificate_code}`);
-    assert.equal(verifyOkRes.status, 200);
-    const verifyOkJson = (await verifyOkRes.json()) as Record<string, any>;
-    assert.equal(verifyOkJson.ok, true);
-    assert.equal(verifyOkJson.valid, true);
-    assert.equal(verifyOkJson.certificateCode, issuedCert.certificate_code);
-    assert.equal(verifyOkJson.studentName, 'Ana Carolina Souza');
-    assert.equal(verifyOkJson.courseTitle, 'Massas Italianas');
-    assert.equal('cpf' in verifyOkJson, false);
-    assert.equal('cpfMasked' in verifyOkJson, false);
-    assert.equal('email' in verifyOkJson, false);
-    assert.equal('user_id' in verifyOkJson, false);
-    assert.equal('full_address' in verifyOkJson, false);
-    const verifyRaw = JSON.stringify(verifyOkJson);
-    assert.equal(verifyRaw.includes('456.789'), false);
-    assert.equal(verifyRaw.includes('ana@fervec.test'), false);
-
-    const verifyBadRes = await fetch(`${baseUrl}/api/certificates/verify/BAD!CODE`);
-    assert.equal(verifyBadRes.status, 400);
-
-    const verifyMissingRes = await fetch(`${baseUrl}/api/certificates/verify/FC-2026-NOTFOUND`);
-    assert.equal(verifyMissingRes.status, 404);
-
-    // Test 21: Address fields from signup metadata persist in profiles table during ensureUserProfileRow
-    const addrClaimRes = await fetch(`${baseUrl}/api/session/claim`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-addr' },
-      body: JSON.stringify({ deviceLabel: 'Address Test' }),
-    });
-    const addrClaimJson = (await addrClaimRes.json()) as Record<string, any>;
-    const addrWsRes = await fetch(`${baseUrl}/api/workspace/state`, {
-      headers: {
-        'x-test-user': 'user-addr',
-        'x-fervec-session-id': addrClaimJson.signedToken,
-      },
-    });
-    assert.equal(addrWsRes.status, 200);
-    const addrWsJson = (await addrWsRes.json()) as Record<string, any>;
-    assert.equal(addrWsJson.profile.postal_code, '01310-100');
-    assert.equal(addrWsJson.profile.street, 'Avenida Paulista');
-    assert.equal(addrWsJson.profile.street_number, '1578');
-    assert.equal(addrWsJson.profile.neighborhood, 'Bela Vista');
-    assert.equal(addrWsJson.profile.city, 'São Paulo');
-    assert.equal(addrWsJson.profile.state, 'SP');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
-
-test('GET /api/certificates/verify/:code returns 503 when Supabase client is unavailable', async () => {
-  const app = express();
-  registerCourseApiRoutes(app, {
-    getPublicOrServiceClient: () => null,
-  });
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/certificates/verify/FC-2026-TEST1234`);
-    assert.equal(res.status, 503);
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
-
-test('Spoofed module_progress.exam_status=passed without verified exam attempt or completed enrollment cannot unlock certificate', async () => {
-  const { db, makeClientForUser } = createMockSupabaseDb();
-  const app = express();
-  app.use(express.json());
-  singleSessionManager.resetForTests();
-  registerCourseApiRoutes(app, {
-    resolveAuth: async (req) => {
-      const uid = req.headers['x-test-user'] as string | undefined;
-      if (!uid) return null;
-      return {
-        supabase: makeClientForUser(uid) as never,
-        user: {
-          id: uid,
-          email: uid === 'user-a' ? 'ana@fervec.test' : 'bruno@fervec.test',
-          created_at: '2026-11-15T12:00:00.000Z',
-          email_confirmed_at: '2026-11-18T10:05:00.000Z',
-          user_metadata: {},
-        } as never,
-      };
-    },
-    getPublicOrServiceClient: () => makeClientForUser('__service__') as never,
-  });
-
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const courseId = '8a3c38ad-d5de-424a-868d-325420b7470b';
-
-  try {
-    // Inject spoofed module_progress row with exam_status = 'passed' while enrollment is still in_progress and no passing assessment attempt exists
-    db.student_enrollments.push({
-      id: 'enr-spoof-progress',
-      user_id: 'user-a',
-      course_id: courseId,
-      status: 'in_progress',
-      progress_percent: 100,
-    });
-    db.module_progress.push({
-      id: 'mp-spoof-1',
-      user_id: 'user-a',
-      course_id: courseId,
-      module_id: 'm1',
-      status: 'completed',
-      exam_status: 'passed',
-      completed_stages: [0, 1, 2, 3, 4, 5],
-      review_completed: true,
-    });
-
-    const wsRes = await fetch(`${baseUrl}/api/workspace/state`, {
-      headers: sessionHeaders('user-a'),
-    });
-    assert.equal(wsRes.status, 200);
-    const wsJson = (await wsRes.json()) as Record<string, any>;
-    assert.equal(wsJson.eligibleForCertificate, false);
-
-    const issueBlockedRes = await fetch(`${baseUrl}/api/certificates/issue`, {
-      method: 'POST',
-      headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ courseSlug: 'massas-italianas' }),
-    });
-    assert.equal(issueBlockedRes.status, 403);
-    assert.equal(db.certificates.length, 0);
-
-    // Legitimate completed enrollment (authoritative server completion) still unlocks certificate
-    db.student_enrollments[0].status = 'completed';
-    const issueOkRes = await fetch(`${baseUrl}/api/certificates/issue`, {
-      method: 'POST',
-      headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ courseSlug: 'massas-italianas' }),
-    });
-    assert.equal(issueOkRes.status, 200);
-    const issueOkJson = (await issueOkRes.json()) as Record<string, any>;
-    assert.ok(issueOkJson.certificate?.certificate_code);
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
-
-
 
 
