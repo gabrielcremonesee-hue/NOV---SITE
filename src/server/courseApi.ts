@@ -568,6 +568,90 @@ async function getPassingExamAttempts(
   return (data || []) as AssessmentAttemptRow[];
 }
 
+interface ModuleCompletionCheckInput {
+  courseModules: Array<Pick<CourseModuleRow, 'module_key' | 'total_steps'>>;
+  progressRows: Array<
+    Pick<
+      ModuleProgressRow,
+      'module_key' | 'done_steps' | 'review_done' | 'lesson_finished' | 'work_finished' | 'exam_status' | 'updated_at'
+    >
+  >;
+  attempts: Array<Pick<AssessmentAttemptRow, 'module_key' | 'attempt_type' | 'passed' | 'attempted_at'>>;
+  enrollmentCompletedAt?: string | null;
+}
+
+function evaluateFullCourseModulesCompletion(input: ModuleCompletionCheckInput): {
+  completed: boolean;
+  effectiveCompletedAt: string | null;
+  completedModules: number;
+  totalModules: number;
+} {
+  const mods = input.courseModules || [];
+  if (mods.length === 0) {
+    return { completed: false, effectiveCompletedAt: null, completedModules: 0, totalModules: 0 };
+  }
+
+  const progByKey = new Map<
+    string,
+    Pick<
+      ModuleProgressRow,
+      'module_key' | 'done_steps' | 'review_done' | 'lesson_finished' | 'work_finished' | 'exam_status' | 'updated_at'
+    >
+  >();
+  for (const row of input.progressRows || []) {
+    if (row.module_key) {
+      progByKey.set(row.module_key, row);
+    }
+  }
+
+  const passingExamByKey = new Map<string, string>();
+  const workAttemptKeys = new Set<string>();
+  for (const att of input.attempts || []) {
+    if (!att.module_key) continue;
+    if (att.attempt_type === 'work') {
+      workAttemptKeys.add(att.module_key);
+    } else if (att.attempt_type === 'exam' && att.passed) {
+      if (!passingExamByKey.has(att.module_key)) {
+        passingExamByKey.set(att.module_key, att.attempted_at || '');
+      }
+    }
+  }
+
+  let completedModules = 0;
+  let latestCompletedTimestamp = '';
+
+  for (const mod of mods) {
+    const prog = progByKey.get(mod.module_key);
+    const requiredSteps = getModuleLimits(mod.module_key, mod.total_steps).steps;
+    const minSteps = Math.min(Number(mod.total_steps || requiredSteps), requiredSteps);
+    const doneStepsCount = Array.isArray(prog?.done_steps) ? prog.done_steps.length : 0;
+
+    const lessonDone = Boolean(prog?.lesson_finished) || doneStepsCount >= Math.max(1, minSteps);
+    const workDone = Boolean(prog?.work_finished) || workAttemptKeys.has(mod.module_key);
+    const reviewDone = Boolean(prog?.review_done);
+    const examPassed = prog?.exam_status === 'passed' || passingExamByKey.has(mod.module_key);
+
+    if (lessonDone && workDone && reviewDone && examPassed) {
+      completedModules += 1;
+      const candidateTs =
+        passingExamByKey.get(mod.module_key) || (prog?.updated_at ? String(prog.updated_at) : '');
+      if (candidateTs && candidateTs > latestCompletedTimestamp) {
+        latestCompletedTimestamp = candidateTs;
+      }
+    }
+  }
+
+  const allCompleted = completedModules === mods.length;
+  return {
+    completed: allCompleted,
+    effectiveCompletedAt: allCompleted
+      ? input.enrollmentCompletedAt || latestCompletedTimestamp || null
+      : null,
+    completedModules,
+    totalModules: mods.length,
+  };
+}
+
 async function hasVerifiedCourseCompletion(
   supabase: SupabaseClient,
   params: {
@@ -576,42 +660,53 @@ async function hasVerifiedCourseCompletion(
     passingExams: AssessmentAttemptRow[];
     enrollment: EnrollmentRow | null;
     progressRows?: ModuleProgressRow[];
+    courseModules?: CourseModuleRow[];
+    attempts?: AssessmentAttemptRow[];
   }
 ): Promise<{ completed: boolean; effectiveCompletedAt: string | null }> {
-  if (params.passingExams.length > 0) {
-    return {
-      completed: true,
-      effectiveCompletedAt:
-        params.enrollment?.completed_at || params.passingExams[0]?.attempted_at || null,
-    };
+  let courseModules = params.courseModules;
+  if (!courseModules) {
+    const { data: modsData } = await supabase
+      .from('course_modules')
+      .select('id, course_id, module_key, total_steps')
+      .eq('course_id', params.courseId);
+    courseModules = (modsData || []) as CourseModuleRow[];
   }
 
-  if (params.enrollment?.status === 'completed' || Boolean(params.enrollment?.completed_at)) {
-    return {
-      completed: true,
-      effectiveCompletedAt: params.enrollment?.completed_at || params.enrollment?.updated_at || null,
-    };
-  }
-
-  let rows = params.progressRows;
-  if (!rows) {
+  let progressRows = params.progressRows;
+  if (!progressRows) {
     const { data } = await supabase
       .from('module_progress')
-      .select('id, exam_status, updated_at')
+      .select('id, user_id, course_id, module_key, done_steps, review_done, lesson_finished, work_finished, exam_status, updated_at')
       .eq('user_id', params.userId)
       .eq('course_id', params.courseId);
-    rows = (data || []) as ModuleProgressRow[];
+    progressRows = (data || []) as ModuleProgressRow[];
   }
 
-  const passedModule = rows.find((m) => m.exam_status === 'passed');
-  if (passedModule) {
-    return {
-      completed: true,
-      effectiveCompletedAt: passedModule.updated_at || null,
-    };
+  let attempts = params.attempts;
+  if (!attempts) {
+    const { data } = await supabase
+      .from('assessment_attempts')
+      .select('id, module_key, attempt_type, passed, attempted_at')
+      .eq('user_id', params.userId)
+      .eq('course_id', params.courseId)
+      .order('attempted_at', { ascending: true });
+    attempts = ((data || []) as AssessmentAttemptRow[]).length > 0
+      ? ((data || []) as AssessmentAttemptRow[])
+      : params.passingExams;
   }
 
-  return { completed: false, effectiveCompletedAt: null };
+  const evalRes = evaluateFullCourseModulesCompletion({
+    courseModules,
+    progressRows,
+    attempts,
+    enrollmentCompletedAt: params.enrollment?.completed_at || null,
+  });
+
+  return {
+    completed: evalRes.completed,
+    effectiveCompletedAt: evalRes.effectiveCompletedAt,
+  };
 }
 
 async function tryUploadCertificatePdfToStorage(
@@ -732,7 +827,14 @@ async function listEnrichedUserCertificates(
     coursesById?: Map<string, CourseRow & { estimatedMinutes: number; workloadLabel: string }>;
   }
 ): Promise<EnrichedCertificateRecord[]> {
-  const [{ data: certsData }, coursesBundle, enrollmentsRes, passingAttemptsRes, moduleProgRes] = await Promise.all([
+  const [
+    { data: certsData },
+    coursesBundle,
+    enrollmentsRes,
+    attemptsRes,
+    moduleProgRes,
+    allCourseModulesRes,
+  ] = await Promise.all([
     supabase
       .from('certificates')
       .select(
@@ -749,16 +851,16 @@ async function listEnrichedUserCertificates(
       .eq('user_id', params.userId),
     supabase
       .from('assessment_attempts')
-      .select('id, course_id, attempt_type, passed, attempted_at')
+      .select('id, course_id, module_key, attempt_type, passed, attempted_at')
       .eq('user_id', params.userId)
-      .eq('attempt_type', 'exam')
-      .eq('passed', true)
       .order('attempted_at', { ascending: true }),
     supabase
       .from('module_progress')
-      .select('course_id, exam_status, updated_at')
-      .eq('user_id', params.userId)
-      .eq('exam_status', 'passed'),
+      .select('course_id, module_key, done_steps, review_done, lesson_finished, work_finished, exam_status, updated_at')
+      .eq('user_id', params.userId),
+    supabase
+      .from('course_modules')
+      .select('course_id, module_key, total_steps'),
   ]);
 
   const rawCerts = (certsData || []) as CertificateRow[];
@@ -769,37 +871,47 @@ async function listEnrichedUserCertificates(
     }
   }
 
-  const earliestPassByCourse = new Map<string, string>();
-  for (const att of (passingAttemptsRes.data || []) as AssessmentAttemptRow[]) {
-    if (!earliestPassByCourse.has(att.course_id)) {
-      earliestPassByCourse.set(att.course_id, att.attempted_at);
-    }
+  const courseModulesByCourse = new Map<string, Array<Pick<CourseModuleRow, 'module_key' | 'total_steps'>>>();
+  for (const cm of (allCourseModulesRes.data || []) as Array<{
+    course_id: string;
+    module_key: string;
+    total_steps: number;
+  }>) {
+    const list = courseModulesByCourse.get(cm.course_id) || [];
+    list.push({ module_key: cm.module_key, total_steps: cm.total_steps });
+    courseModulesByCourse.set(cm.course_id, list);
   }
 
-  const passedModuleByCourse = new Map<string, string>();
-  for (const mp of (moduleProgRes.data || []) as Array<{ course_id: string; exam_status: string; updated_at?: string }>) {
-    if (mp.exam_status === 'passed' && !passedModuleByCourse.has(mp.course_id)) {
-      passedModuleByCourse.set(mp.course_id, mp.updated_at || '');
-    }
+  const progressByCourse = new Map<string, ModuleProgressRow[]>();
+  for (const mp of (moduleProgRes.data || []) as ModuleProgressRow[]) {
+    const list = progressByCourse.get(mp.course_id) || [];
+    list.push(mp);
+    progressByCourse.set(mp.course_id, list);
+  }
+
+  const attemptsByCourse = new Map<string, AssessmentAttemptRow[]>();
+  for (const att of (attemptsRes.data || []) as AssessmentAttemptRow[]) {
+    const list = attemptsByCourse.get(att.course_id) || [];
+    list.push(att);
+    attemptsByCourse.set(att.course_id, list);
   }
 
   const result: EnrichedCertificateRecord[] = [];
   for (const cert of rawCerts) {
     const courseMeta = coursesBundle.byId.get(cert.course_id);
     const enr = enrollmentsByCourse.get(cert.course_id);
-    const passIso = earliestPassByCourse.get(cert.course_id);
-    const modPassIso = passedModuleByCourse.get(cert.course_id);
-    const isCompletedInDb =
-      Boolean(passIso) ||
-      enr?.status === 'completed' ||
-      Boolean(enr?.completed_at) ||
-      passedModuleByCourse.has(cert.course_id);
+    const fullCheck = evaluateFullCourseModulesCompletion({
+      courseModules: courseModulesByCourse.get(cert.course_id) || [],
+      progressRows: progressByCourse.get(cert.course_id) || [],
+      attempts: attemptsByCourse.get(cert.course_id) || [],
+      enrollmentCompletedAt: enr?.completed_at || null,
+    });
 
-    if (!params.canBypassExamForCertificates && !isCompletedInDb) {
+    if (!params.canBypassExamForCertificates && !fullCheck.completed) {
       continue;
     }
 
-    const completionIso = enr?.completed_at || passIso || modPassIso || cert.issued_at;
+    const completionIso = fullCheck.effectiveCompletedAt || enr?.completed_at || cert.issued_at;
     const workloadMinutes = courseMeta?.estimatedMinutes ?? 240;
     const workloadLabel = courseMeta?.workloadLabel ?? '4 horas';
     const studentName = params.profile.full_name || cert.student_name_snapshot;
@@ -909,6 +1021,8 @@ export function registerCourseApiRoutes(
       passingExams,
       enrollment,
       progressRows: (progressRows || []) as ModuleProgressRow[],
+      courseModules: courseCtx.modules,
+      attempts,
     });
     const eligibleForCertificate = devPerm.canBypassExamForCertificates || completionCheck.completed;
 
@@ -1566,31 +1680,40 @@ export function registerCourseApiRoutes(
     let issuedCert: CertificateRow | null = null;
     let completionIso = enrollment?.completed_at || null;
 
-    if (attemptType === 'exam' && graded.passed) {
-      completionIso = enrollment?.completed_at || nowIso;
-      if (enrollment) {
-        await supabase
-          .from('student_enrollments')
-          .update({
-            status: 'completed',
-            completed_at: completionIso,
-            last_module_key: moduleKey,
-            updated_at: nowIso,
-          })
-          .eq('id', enrollment.id);
-      }
-
-      const certRes = await idempotentIssueCertificate(supabase, {
+    if (attemptType === 'exam') {
+      const passingNow = await getPassingExamAttempts(supabase, user.id, courseCtx.course.id);
+      const completionCheck = await hasVerifiedCourseCompletion(supabase, {
         userId: user.id,
-        course: courseCtx.course,
-        profile,
+        courseId: courseCtx.course.id,
+        passingExams: passingNow,
+        enrollment,
+        courseModules: courseCtx.modules,
       });
-      issuedCert = certRes.certificate;
-    } else if (attemptType === 'exam') {
-      // Only return an existing certificate if the user had already earned approval previously
-      const passingBefore = await getPassingExamAttempts(supabase, user.id, courseCtx.course.id);
-      if (passingBefore.length > 0) {
-        issuedCert = await findExistingCertificate(supabase, user.id, courseCtx.course.id);
+
+      if (devPerm.canBypassExamForCertificates || (graded.passed && completionCheck.completed) || completionCheck.completed) {
+        completionIso = completionCheck.effectiveCompletedAt || enrollment?.completed_at || nowIso;
+        if (enrollment && enrollment.status !== 'completed') {
+          await supabase
+            .from('student_enrollments')
+            .update({
+              status: 'completed',
+              completed_at: completionIso,
+              last_module_key: moduleKey,
+              updated_at: nowIso,
+            })
+            .eq('id', enrollment.id);
+        }
+
+        if (graded.passed || devPerm.canBypassExamForCertificates) {
+          const certRes = await idempotentIssueCertificate(supabase, {
+            userId: user.id,
+            course: courseCtx.course,
+            profile,
+          });
+          issuedCert = certRes.certificate;
+        } else {
+          issuedCert = await findExistingCertificate(supabase, user.id, courseCtx.course.id);
+        }
       }
     }
 
@@ -1717,6 +1840,7 @@ export function registerCourseApiRoutes(
       courseId: courseCtx.course.id,
       passingExams,
       enrollment,
+      courseModules: courseCtx.modules,
     });
     const eligible =
       devPerm.canBypassExamForCertificates ||
@@ -1818,11 +1942,12 @@ export function registerCourseApiRoutes(
       courseId: courseCtx.course.id,
       passingExams,
       enrollment,
+      courseModules: courseCtx.modules,
     });
 
     if (!devPerm.canBypassExamForCertificates && !completionCheck.completed) {
       res.status(403).json({
-        error: `Certificado bloqueado: é necessário concluir os requisitos e ser aprovado na prova do curso (mínimo ${PASSING_SCORE_PERCENT}%).`,
+        error: `Certificado bloqueado: é necessário concluir todos os ${courseCtx.modules.length} módulos obrigatórios (aulas, trabalhos, revisões e provas com nota mínima de ${PASSING_SCORE_PERCENT}%).`,
       });
       return;
     }
@@ -1974,6 +2099,7 @@ export function registerCourseApiRoutes(
       courseId: cert.course_id,
       passingExams,
       enrollment,
+      courseModules: courseCtx?.modules,
     });
 
     if (
@@ -2772,6 +2898,222 @@ export function registerCourseApiRoutes(
       supplierMaskedCpf: maskCpfForLogs(SUPPLIER_IDENTITY.cpf),
       addressPending: SUPPLIER_IDENTITY.addressPending,
       singleSessionActiveCount: singleSessionManager.getActiveCount(),
+    });
+  });
+
+  // Render PDF using existing generateCertificatePdf() when Supabase is not active (Phase 1 offline mode).
+  // Strictly rejects unless requester is the authorized admin e-mail OR supplies full completion proof for ALL 6 modules.
+  app.post('/api/certificates/render-local-pdf', async (req: Request, res: Response) => {
+    if (getServerSupabaseEnv()) {
+      res.status(403).json({
+        error: 'Emissão local desativada quando o banco Supabase está configurado. Use /api/certificates/issue.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      studentName?: string;
+      studentEmail?: string;
+      cpfMasked?: string;
+      courseTitle?: string;
+      workloadLabel?: string;
+      completionDate?: string;
+      certificateCode?: string;
+      completedModules?: Array<{
+        id?: string;
+        lessonCompleted?: boolean;
+        workCompleted?: boolean;
+        reviewCompleted?: boolean;
+        examPassed?: boolean;
+        latestExamScore?: number;
+      }>;
+    };
+
+    const email = String(body.studentEmail || '').trim().toLowerCase();
+    const isAdminAccount = email === OFFICIAL_PRIMARY_ADMIN_EMAIL;
+    const mods = Array.isArray(body.completedModules) ? body.completedModules : [];
+    const byId = new Map(mods.map((m) => [String(m.id || ''), m]));
+    const allModulesVerified =
+      ALL_MODULE_KEYS.length > 0 &&
+      ALL_MODULE_KEYS.every((key) => {
+        const entry = byId.get(key);
+        return Boolean(
+          entry &&
+            entry.lessonCompleted &&
+            entry.workCompleted &&
+            entry.reviewCompleted &&
+            entry.examPassed &&
+            (typeof entry.latestExamScore !== 'number' || entry.latestExamScore >= PASSING_SCORE_PERCENT)
+        );
+      });
+
+    if (!isAdminAccount && !allModulesVerified) {
+      res.status(403).json({
+        error: `Certificado bloqueado: conclua todos os ${ALL_MODULE_KEYS.length} módulos obrigatórios (aulas, trabalhos, revisões e provas com nota >= ${PASSING_SCORE_PERCENT}%).`,
+      });
+      return;
+    }
+
+    const studentName = String(body.studentName || '').trim() || (isAdminAccount ? 'FerveC Gastronomia' : '');
+    if (!studentName) {
+      res.status(400).json({ error: 'Nome do aluno obrigatório para gerar o certificado.' });
+      return;
+    }
+
+    const code =
+      typeof body.certificateCode === 'string' && /^FC-[A-Za-z0-9-]{4,24}$/.test(body.certificateCode.trim())
+        ? body.certificateCode.trim()
+        : generateCertificateCode();
+    const nowBr = formatBrDate(new Date().toISOString());
+
+    try {
+      const pdfBytes = await generateCertificatePdf({
+        studentName,
+        cpfMasked: String(body.cpfMasked || '').trim() || '***.***.***-**',
+        courseTitle: String(body.courseTitle || '').trim() || 'Massas Italianas',
+        workloadLabel: String(body.workloadLabel || '').trim() || '4 horas e 8 minutos',
+        completionDate: String(body.completionDate || '').trim() || nowBr,
+        issuedDate: nowBr,
+        certificateCode: code,
+      });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="certificado-fervec-${code}.pdf"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(Buffer.from(pdfBytes));
+    } catch {
+      res.status(500).json({ error: 'Falha ao gerar o arquivo PDF do certificado.' });
+    }
+  });
+
+  // Phase 1 offline content & assessment routes (strictly disabled when Supabase is configured)
+  app.get('/api/local/course/content', (req: Request, res: Response) => {
+    if (getServerSupabaseEnv()) {
+      res.status(403).json({
+        ok: false,
+        error: 'Rota local desativada com Supabase configurado. Use /api/course/content.',
+      });
+      return;
+    }
+    const requestedModule =
+      typeof req.query.moduleKey === 'string' && req.query.moduleKey.trim()
+        ? normalizeModuleKeyInput(req.query.moduleKey)
+        : undefined;
+    const content = getProtectedCourseContent(requestedModule);
+    if (!content) {
+      res.status(400).json({ ok: false, error: 'Módulo inválido.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.json(content);
+  });
+
+  app.get('/api/local/assessments/questions', (req: Request, res: Response) => {
+    if (getServerSupabaseEnv()) {
+      res.status(403).json({
+        ok: false,
+        error: 'Rota local desativada com Supabase configurado. Use /api/assessments/questions.',
+      });
+      return;
+    }
+    const moduleKey = normalizeModuleKeyInput(req.query.moduleKey);
+    const rawType = String(req.query.attemptType || 'work').trim().toLowerCase();
+    const attemptType = rawType === 'exam' ? 'exam' : rawType === 'work' ? 'work' : null;
+    if (!isValidModuleKey(moduleKey) || !attemptType) {
+      res.status(400).json({ ok: false, error: 'Parâmetros de módulo ou tipo de avaliação inválidos.' });
+      return;
+    }
+    const sanitized = getSanitizedAssessmentQuestions(moduleKey, attemptType);
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.json({ ok: true, ...sanitized });
+  });
+
+  app.post('/api/local/assessments/work-feedback', (req: Request, res: Response) => {
+    if (getServerSupabaseEnv()) {
+      res.status(403).json({
+        ok: false,
+        error: 'Rota local desativada com Supabase configurado. Use /api/assessments/work-feedback.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as {
+      moduleKey?: string;
+      questionIndex?: number;
+      selectedAnswer?: number;
+    };
+    const moduleKey = normalizeModuleKeyInput(body.moduleKey);
+    if (!isValidModuleKey(moduleKey)) {
+      res.status(400).json({ ok: false, error: 'Módulo inválido.' });
+      return;
+    }
+    const result = evaluateWorkSingleAnswer(
+      moduleKey,
+      Number(body.questionIndex),
+      Number(body.selectedAnswer)
+    );
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/local/assessments/submit', (req: Request, res: Response) => {
+    if (getServerSupabaseEnv()) {
+      res.status(403).json({
+        ok: false,
+        error: 'Rota local desativada com Supabase configurado. Use /api/assessments/submit.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as {
+      moduleKey?: string;
+      attemptType?: 'work' | 'exam';
+      answers?: unknown[];
+      displayedOptionOrders?: unknown;
+    };
+    const moduleKey = normalizeModuleKeyInput(body.moduleKey);
+    const attemptType = body.attemptType === 'work' ? 'work' : 'exam';
+    if (!isValidModuleKey(moduleKey)) {
+      res.status(400).json({ error: 'Módulo inválido.' });
+      return;
+    }
+    const displayedOptionOrders = Array.isArray(body.displayedOptionOrders)
+      ? body.displayedOptionOrders.map((arr) =>
+          Array.isArray(arr) ? arr.filter((item): item is string => typeof item === 'string') : []
+        )
+      : undefined;
+    const graded = gradeAssessment(
+      moduleKey,
+      attemptType,
+      body.answers || [],
+      displayedOptionOrders ? { displayedOptionOrders } : undefined
+    );
+    if (!graded.ok) {
+      res.status(400).json({ error: graded.error || 'Respostas inválidas.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      moduleKey,
+      attemptType,
+      score: graded.score,
+      correctCount: graded.correctCount,
+      totalQuestions: graded.totalQuestions,
+      passed: graded.passed,
+      bankVersion: graded.bankVersion,
+      questionIds: graded.questionIds,
+      selectedOptionIds: graded.selectedOptionIds,
+      questionSnapshots: graded.questionSnapshots,
+      attempt: {
+        id: `local-${Date.now().toString(36)}`,
+        module_key: moduleKey,
+        attempt_type: attemptType,
+        score: graded.score,
+        passed: graded.passed,
+        answers: graded.answers,
+        attempted_at: new Date().toISOString(),
+      },
     });
   });
 }

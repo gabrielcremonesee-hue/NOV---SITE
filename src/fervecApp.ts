@@ -149,6 +149,9 @@ import {
   ModuleRuntimeProgress,
 } from './utils/courseProgressEngine';
 import {
+  renderLocalCertificatePdfBlob,
+} from './utils/supabase/courseSync';
+import {
   authenticateUnifiedProvisional,
   createProvisionalCoupon,
   grantProvisionalCourseEntitlement,
@@ -160,17 +163,9 @@ import {
   recordProvisionalCouponRedemption,
   revokeProvisionalOrderWithdrawal,
   saveProvisionalDemoOrder,
-  setPhase1AdminPreviewEnabled,
   toggleProvisionalCouponActive,
   upsertUnifiedAccountFromProfile,
 } from './services/provisionalStore';
-import {
-  canAccessCertificateTab,
-  hasCoursePurchaseAccess,
-  isFullCourseCompletedForCertificate,
-  isOfficialAdminAccount,
-  resolveCourseActionGate,
-} from './utils/accessControl';
 import {
   CHEF_VOICE_TEST_PHRASE,
   DEFAULT_CHEF_VOICE_CONFIG,
@@ -187,7 +182,7 @@ import {
 import { AppliedPaymentCouponView } from './components/paymentsView';
 import { listAvailablePtBrVoices, previewChefVoice } from './utils/audio';
 import { createStoredProfile } from './utils/profile';
-import { buildPrintableContractText, SUPPLIER_IDENTITY } from './config/legalConfig';
+import { SUPPLIER_IDENTITY } from './config/legalConfig';
 
 interface WineProfile {
   id: string;
@@ -420,7 +415,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   let adminVoiceConfig = loadChefVoiceConfig();
   let adminVoiceTestPhrase = CHEF_VOICE_TEST_PHRASE;
   let adminVoiceStatusLabel = 'Configuração local salva';
-  let paymentsPreContractAccepted = false;
   let adminTelemetry: ServerAdminTelemetry | null = null;
   let adminTelemetryLoaded = false;
 
@@ -436,7 +430,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     { isCorrect: boolean; correctIndex: number; explanation: string; tip: string }
   >();
   let pendingPaymentRedirect = false;
-  let pendingCourseAccessAfterLogin = false;
 
   function clearProtectedRuntimeCaches() {
     protectedContent = null;
@@ -453,65 +446,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       return Boolean(userProfile);
     }
     return userProfile?.authSource === 'supabase';
-  }
-
-  function isAdminUser(): boolean {
-    return isOfficialAdminAccount({
-      email: userProfile?.email,
-      authSource: userProfile?.authSource,
-      isOfflinePhase1: PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED,
-      serverCanAccessAdmin: workspaceData?.permissions?.canAccessAdminPanel,
-    });
-  }
-
-  function hasCourseOrAdminAccess(): boolean {
-    const admin = isAdminUser();
-    const offline = PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED;
-    const provisional = Boolean(
-      offline && userProfile?.email && hasProvisionalCourseEntitlement(userProfile.email, 'massas-italianas')
-    );
-    const wsStatus = String(workspaceData?.enrollment?.status || '').toLowerCase();
-    const workspaceEnrolled =
-      wsStatus === 'in_progress' || wsStatus === 'active' || wsStatus === 'completed';
-    return hasCoursePurchaseAccess({
-      isAdmin: admin,
-      hasProvisionalEntitlement: provisional,
-      paymentIsEnrolled: Boolean(paymentSummary.isEnrolled),
-      workspaceIsEnrolled: workspaceEnrolled,
-    });
-  }
-
-  function canAccessCertificate(): boolean {
-    const admin = isAdminUser();
-    const hasPurchase = hasCourseOrAdminAccess();
-    const evaluated = evaluateMainCourseProgress();
-    const fullCompleted = isFullCourseCompletedForCertificate(evaluated);
-    return canAccessCertificateTab({
-      isAdmin: admin,
-      hasCoursePurchase: hasPurchase,
-      isFullCourseCompleted: fullCompleted,
-    });
-  }
-
-  function requireCourseAccessGate(): boolean {
-    const gate = resolveCourseActionGate({
-      isAuthenticated: isAuthenticatedUser(),
-      isAdmin: isAdminUser(),
-      hasCoursePurchase: hasCourseOrAdminAccess(),
-    });
-    if (gate === 'allow') {
-      return true;
-    }
-    if (gate === 'login') {
-      pendingCourseAccessAfterLogin = true;
-      openLoginModal('Faça login ou crie seu cadastro para continuar. Após entrar, alunos sem compra são direcionados ao checkout.');
-      return false;
-    }
-    pendingCourseAccessAfterLogin = false;
-    showToast('Adquira o curso Massas Italianas para desbloquear este conteúdo.', 'warning');
-    go('payments');
-    void hydratePaymentsSummary(true);
-    return false;
   }
 
   function getPublicModule(moduleId: string): PublicModuleSummary | undefined {
@@ -584,7 +518,10 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
   async function ensureProtectedCourseContentLoaded(): Promise<boolean> {
     if (protectedContent) return true;
-    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED || userProfile?.authSource !== 'supabase') {
+    if (!PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED && userProfile?.authSource !== 'supabase') {
+      return false;
+    }
+    if ((PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) && !hasUserAcquiredAnyCourse()) {
       return false;
     }
     if (protectedContentLoading) return false;
@@ -621,7 +558,14 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     const key = `${moduleKey}:${attemptType}`;
     const cached = sanitizedBankCache.get(key);
     if (cached) return cached;
-    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED || userProfile?.authSource !== 'supabase') {
+    if (!PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED && userProfile?.authSource !== 'supabase') {
+      return null;
+    }
+    if (
+      (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) &&
+      !hasUserAcquiredAnyCourse() &&
+      !(state.demo && moduleKey === 'carbonara')
+    ) {
       return null;
     }
     if (sanitizedBankLoading.has(key)) return null;
@@ -715,12 +659,20 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       route = 'sales';
       return;
     }
+    if (rawHash === '#/cursos' || rawHash === '#/meus-cursos') {
+      route = hasUserAcquiredAnyCourse() ? 'courses' : 'sales';
+      return;
+    }
     if (rawHash === '#/criar-perfil' || rawHash === '#/cadastro') {
       route = 'create-profile';
       return;
     }
     if (rawHash === '#/certificados' || rawHash === '#/certificado') {
-      route = 'certificate';
+      route = isCourseCertificateUnlocked()
+        ? 'certificate'
+        : hasUserAcquiredAnyCourse()
+          ? 'progress'
+          : 'sales';
       return;
     }
     if (rawHash === '#/pagamentos' || rawHash === '#/pagamento') {
@@ -728,7 +680,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       return;
     }
     if (rawHash === '#/admin' || rawHash === '#/painel-admin') {
-      route = 'admin';
+      route = canShowAdminPanelLink() ? 'admin' : 'home';
       return;
     }
     if (rawHash.startsWith('#/memorial/')) {
@@ -1032,8 +984,8 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       title: 'Massas Italianas',
       subtitle: course.subtitle,
       available: true,
-      requiresEnrollment: true,
-      isEnrolled: hasCourseOrAdminAccess(),
+      requiresEnrollment: false,
+      isEnrolled: true,
       modules: PUBLIC_MODULES.map((m) => ({
         id: m.id,
         index: m.index,
@@ -1179,8 +1131,49 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     </svg>`;
   }
 
+  const AUTHORIZED_ADMIN_EMAIL = 'fervecrgastronomia@gmail.com';
+
   function canShowAdminPanelLink(): boolean {
-    return isAdminUser();
+    const email = (userProfile?.email || '').trim().toLowerCase();
+    if (email !== AUTHORIZED_ADMIN_EMAIL) return false;
+    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
+      return true;
+    }
+    return Boolean(
+      userProfile?.authSource === 'supabase' && workspaceData?.permissions?.canAccessAdminPanel
+    );
+  }
+
+  function hasUserAcquiredAnyCourse(): boolean {
+    if (canShowAdminPanelLink()) return true;
+    if (userProfile?.email && hasProvisionalCourseEntitlement(userProfile.email, 'massas-italianas')) {
+      return true;
+    }
+    return Boolean(paymentSummary.isEnrolled || workspaceData?.isEnrolled);
+  }
+
+  function isCourseCertificateUnlocked(): boolean {
+    if (canShowAdminPanelLink()) return true;
+    if (!hasUserAcquiredAnyCourse()) return false;
+    const evaluated = evaluateMainCourseProgress();
+    if (!evaluated.courseCertificateUnlocked) return false;
+    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
+      return true;
+    }
+    return Boolean(
+      userProfile?.authSource === 'supabase' &&
+        (workspaceData?.eligibleForCertificate ||
+          issuedCertificate ||
+          (Array.isArray(workspaceData?.certificates) && workspaceData!.certificates.length > 0))
+    );
+  }
+
+  function openCertificateLockedModal(): void {
+    const evaluated = evaluateMainCourseProgress();
+    showModal(
+      'Certificado bloqueado até concluir o curso',
+      `Você concluiu ${evaluated.completedModulesCount} de ${evaluated.modules.length} módulos. Para liberar a aba Certificados e emitir o documento oficial em PDF, finalize todas as etapas da aula, o trabalho prático, a revisão e obtenha aprovação na prova (mínimo ${PASSING_SCORE_PERCENT}%) em todos os ${evaluated.modules.length} módulos.`
+    );
   }
 
   function accountDropdownHtml(): string {
@@ -1220,6 +1213,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
   function portalDropdownHtml(): string {
     if (!portalMenuOpen) return '';
+    const certUnlocked = isCourseCertificateUnlocked();
     return `<div class="nav-dropdown account-dropdown portal-dropdown" role="menu" aria-label="Menu do portal">
       <button type="button" data-action="home" role="menuitem">
         <span class="account-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></span>
@@ -1241,9 +1235,9 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         <span class="account-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V11h4v9M10 20V5h4v15M16 20v-8h4v8"/></svg></span>
         <span>Meu Progresso</span>
       </button>
-      <button type="button" class="${!canAccessCertificate() ? 'is-locked' : ''}" data-action="certificate" role="menuitem">
+      <button type="button" data-action="certificate" role="menuitem">
         <span class="account-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="m8.5 12-1 9 4.5-2 4.5 2-1-9"/></svg></span>
-        <span>${canAccessCertificate() ? 'Certificados' : '🔒 Certificados'}</span>
+        <span>${certUnlocked ? 'Certificados' : 'Certificados 🔒'}</span>
       </button>
       <button type="button" data-action="payments" role="menuitem">
         <span class="account-dropdown-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="M2.5 9.8h19M6.2 14.5h4.2"/></svg></span>
@@ -1284,14 +1278,14 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     const isCoursesActive = ['courses', 'course', 'lesson', 'recipe', 'recipeReview', 'questions', 'review', 'exam'].includes(route);
     const isCertActive = route === 'certificate' || route === 'memorial';
     const isCuisinesActive = route === 'sales' || route.startsWith('category-');
-    const certOpen = canAccessCertificate();
 
+    const certUnlocked = isCourseCertificateUnlocked();
     const links: [string, string, string, boolean][] = [
       ['home', 'Início', 'home', route === 'home'],
       ['globe', 'Cozinhas', 'sales', isCuisinesActive],
       ['book', 'Meus cursos', 'courses', isCoursesActive],
       ['chart', 'Meu progresso', 'progress', route === 'progress'],
-      ['award', certOpen ? 'Certificados' : '🔒 Certificados', 'certificate', isCertActive],
+      ['award', certUnlocked ? 'Certificados' : 'Certificados 🔒', 'certificate', isCertActive],
       ['card', 'Pagamentos', 'payments', route === 'payments'],
       ['help', 'Ajuda', 'help', route === 'help'],
     ];
@@ -1370,10 +1364,9 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       <div class="footer-meta-copy">
         <p class="local-note" data-save-status>${
           state.demo
-            ? 'Modo demonstração local: seu progresso permanece salvo apenas neste navegador, sem sincronização entre dispositivos.'
-            : 'Plataforma FerveC Gastronomia · prévia demonstrativa local.'
+            ? 'Modo demonstração local: seu progresso permanece salvo apenas neste navegador.'
+            : 'Plataforma FerveC Gastronomia · Ensino culinário online.'
         }</p>
-        <p class="footer-supplier-line">Fornecedor/Controlador: ${esc(SUPPLIER_IDENTITY.civilName)} (${esc(SUPPLIER_IDENTITY.legalNature)}) · CPF ${esc(SUPPLIER_IDENTITY.cpfFormatted)} · ${esc(SUPPLIER_IDENTITY.officialEmail)} · Endereço físico e vigência de acesso pendentes de confirmação do titular.</p>
       </div>
       <div class="footer-meta-links">
         <button type="button" class="text-action" data-action="open-terms-modal">Termos v${esc(SUPPLIER_IDENTITY.termsVersion)}</button>
@@ -1543,7 +1536,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       },
       {
         icon: '<path d="M8 5h8v5a4 4 0 0 1-8 0zM8 7H5c0 3 1.5 5 3 5M16 7h3c0 3-1.5 5-3 5M12 14v5M9 21h6"/>',
-        label: 'Certificados',
+        label: isCourseCertificateUnlocked() ? 'Certificados' : 'Certificados 🔒',
         action: 'certificate',
       },
       {
@@ -1740,7 +1733,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
             </button>
           </div>
           <div class="footer-legal-row">
-            <span>Fornecedor/Controlador: ${esc(SUPPLIER_IDENTITY.civilName)} (${esc(SUPPLIER_IDENTITY.legalNature)}) · CPF ${esc(SUPPLIER_IDENTITY.cpfFormatted)} · ${esc(SUPPLIER_IDENTITY.officialEmail)}</span>
+            <span>FerveC Gastronomia · Ensino culinário online</span>
             <div class="footer-legal-actions">
               <button type="button" data-action="open-terms-modal">Termos v${esc(SUPPLIER_IDENTITY.termsVersion)}</button>
               <button type="button" data-action="open-privacy-modal">Privacidade (LGPD)</button>
@@ -1755,26 +1748,25 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   function courseTabs(active: string, moduleId = 'carbonara'): string {
     const isCarb = moduleId === 'carbonara';
     const isGlobalCert = active === 'certificate' && isCarb;
-    const certOpen = canAccessCertificate();
-    const tabs: [string, string, boolean][] = [
-      ['AULA', isCarb ? 'lesson' : 'recipe-tab-lesson', false],
-      ['TRABALHO', isCarb ? 'questions' : 'recipe-tab-work', false],
-      ['REVISÃO', isCarb ? 'review' : 'recipe-tab-review', false],
-      ['PROVA', isCarb ? 'exam' : 'recipe-tab-exam', false],
+    const certUnlocked = isCourseCertificateUnlocked();
+    const tabs: [string, string][] = [
+      ['AULA', isCarb ? 'lesson' : 'recipe-tab-lesson'],
+      ['TRABALHO', isCarb ? 'questions' : 'recipe-tab-work'],
+      ['REVISÃO', isCarb ? 'review' : 'recipe-tab-review'],
+      ['PROVA', isCarb ? 'exam' : 'recipe-tab-exam'],
       [
-        certOpen ? 'CERTIFICADO' : '🔒 CERTIFICADO',
+        certUnlocked ? 'CERTIFICADO' : 'CERTIFICADO 🔒',
         isCarb ? (isGlobalCert ? 'certificate' : 'carbonara-cert') : 'recipe-tab-certificate',
-        !certOpen,
       ],
     ];
     return `<nav class="course-tabs" aria-label="Conteúdo do curso">
       ${tabs
-        .map(([label, act, locked]) => {
+        .map(([label, act]) => {
           const isActive =
             (isCarb && (active === act || (act === 'carbonara-cert' && active === 'carbonara-cert'))) ||
             (!isCarb && act === `recipe-tab-${active}`);
           const tabKey = act.replace('recipe-tab-', '');
-          return `<button class="course-tab ${isActive ? 'active' : ''} ${locked ? 'is-locked' : ''}" data-action="${
+          return `<button class="course-tab ${isActive ? 'active' : ''}" data-action="${
             isCarb ? act : 'recipe-tab'
           }" ${!isCarb ? `data-tab="${tabKey}"` : ''} ${isActive ? 'aria-current="page"' : ''}>${label}</button>`;
         })
@@ -1863,27 +1855,9 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
             </div>
           </div>
           <div class="summary-divider" aria-hidden="true"></div>
-          <button class="btn btn-red" data-action="continue-active-course">${hasCourseOrAdminAccess() ? '▶ Continuar Curso' : '🔒 Liberar Curso'}</button>
+          <button class="btn btn-red" data-action="continue-active-course">▶ Continuar Curso</button>
         </div>
       </section>
-
-      ${
-        !hasCourseOrAdminAccess()
-          ? `<div class="course-locked-preview-banner" role="status" style="margin:16px 0 6px;padding:14px 18px;border-radius:14px;background:#fff7ea;border:1px solid #d9b88c;color:#4a2b13;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
-              <div>
-                <strong>🔒 Modo visualização — conteúdo bloqueado</strong>
-                <div style="font-size:13.5px;margin-top:2px;">${
-                  isAuthenticatedUser()
-                    ? 'Seu cadastro está ativo, mas este curso ainda não foi adquirido. Clique em qualquer módulo para ir direto ao pagamento.'
-                    : 'Você pode visualizar a grade do curso. Ao clicar em qualquer módulo ou botão de aula, você será direcionado para fazer login.'
-                }</div>
-              </div>
-              <button type="button" class="btn btn-red" data-action="${isAuthenticatedUser() ? 'payments' : 'open-login-modal'}">${
-                isAuthenticatedUser() ? 'Comprar curso →' : 'Entrar na conta →'
-              }</button>
-            </div>`
-          : ''
-      }
 
       <div class="recipe-grid improved-module-grid">
         ${modules
@@ -1896,7 +1870,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
                 <div class="recipe-card-copy">
                   <div class="module-pill-row">
                     <span class="module-index">Módulo ${r.index}</span>
-                    <span class="module-status status-${r.status}">${esc(r.status === 'locked' ? `🔒 ${r.statusLabel}` : r.statusLabel)}</span>
+                    <span class="module-status status-${r.status}">${esc(r.statusLabel)}</span>
                   </div>
                   <h2>${esc(r.title)}</h2>
                   <span class="module-recipe-tag">${esc(r.recipeTitle)}</span>
@@ -1904,14 +1878,10 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
                   <div class="progress-row">
                     <div class="progress-track"><span style="width:${Math.round((r.doneSteps / r.totalSteps) * 100)}%"></span></div>
                     <small>${r.doneSteps} de ${r.totalSteps} etapas</small>
-                    <button class="module-open-btn" aria-label="${
-                      hasCourseOrAdminAccess()
-                        ? `Abrir módulo ${r.index}: ${esc(r.title)} (${esc(r.recipeTitle)})`
-                        : `Módulo ${r.index} bloqueado: ${esc(r.title)}`
-                    }" data-action="${
+                    <button class="module-open-btn" aria-label="Abrir módulo ${r.index}: ${esc(r.title)} (${esc(r.recipeTitle)})" data-action="${
                       r.id === 'carbonara' ? 'start-course' : 'open-recipe'
                     }" ${r.id !== 'carbonara' ? `data-recipe="${esc(r.id)}"` : ''}>
-                      <span aria-hidden="true">${hasCourseOrAdminAccess() ? '›' : '🔒'}</span>
+                      <span aria-hidden="true">›</span>
                     </button>
                   </div>
                 </div>
@@ -2453,49 +2423,38 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   }
 
   function carbonaraCertPage(): string {
-    const unlocked = canAccessCertificate();
+    const unlocked = isCourseCertificateUnlocked();
     const evaluated = evaluateMainCourseProgress();
-    const isAdm = isAdminUser();
-    if (!unlocked) {
-      return renderCarbonaraTabCockpit(
-        'carbonara-cert',
-        `<section class="certificate-page" style="margin-top:8px">
-          <span class="eyebrow">🔒 ABA DE CERTIFICADO BLOQUEADA</span>
-          <h2>Conclua todo o curso Massas Italianas para desbloquear</h2>
-          <p>O certificado final é liberado somente após a conclusão integral de todos os 6 módulos do curso Massas Italianas (${evaluated.completedModulesCount} de ${evaluated.modules.length} concluídos).</p>
-          <div class="lesson-actions" style="justify-content:flex-start;flex-wrap:wrap;">
-            <button type="button" class="btn btn-red" data-action="progress">Ver Meu Progresso</button>
-            <button type="button" class="btn btn-outline-dark" data-action="courses">Voltar para Meus Cursos</button>
-          </div>
-        </section>`
-      );
-    }
-
-    const isSupabaseUser = userProfile?.authSource === 'supabase';
-    const isDevAdmin = Boolean(
-      isAdm || (isSupabaseUser && workspaceData?.permissions?.canBypassExamForCertificates)
-    );
-    const eligible = isDevAdmin || (isSupabaseUser ? Boolean(workspaceData?.eligibleForCertificate || issuedCertificate) : true);
     return renderCarbonaraTabCockpit(
       'carbonara-cert',
       `<section class="certificate-page" style="margin-top:8px">
         <span class="eyebrow">SEU CERTIFICADO · CURSO MASSAS ITALIANAS</span>
         <h2>Todo aprendizado merece ser celebrado!</h2>
         <p>${
-          isDevAdmin
-            ? 'Conta administrativa autenticada com acesso normal à área de certificados.'
-            : 'Todos os 6 módulos do curso Massas Italianas concluídos com aprovação. Seu certificado já está liberado.'
+          unlocked
+            ? 'Todos os 6 módulos do curso Massas Italianas foram concluídos integralmente. Seu certificado oficial já está liberado!'
+            : `Você concluiu ${evaluated.completedModulesCount} de ${evaluated.modules.length} módulos. O certificado oficial só é desbloqueado após concluir todos os ${evaluated.modules.length} módulos do curso (etapas, trabalho prático, revisão e prova >= ${PASSING_SCORE_PERCENT}%).`
         }</p>
         <div class="certificate-note" style="margin-top:18px">
           <strong>${
-            eligible && issuedCertificate
+            unlocked && issuedCertificate
               ? `Certificado liberado · Código ${esc(issuedCertificate.certificate_code)}`
-              : 'Conclusão confirmada — certificado liberado.'
+              : unlocked
+                ? 'Curso concluído integralmente — certificado pronto para download em PDF.'
+                : 'Certificado bloqueado até conclusão integral.'
           }</strong>
-          <p>Acesse a aba Certificados para visualizar o documento com seus dados reais e emitir em PDF.</p>
+          <p>${
+            unlocked
+              ? 'Acesse a aba Certificados para visualizar o documento com seus dados e baixar o arquivo oficial em PDF.'
+              : 'Continue os módulos pendentes em Meus Cursos para liberar automaticamente seu certificado.'
+          }</p>
         </div>
         <div class="lesson-actions" style="justify-content:flex-start;flex-wrap:wrap;">
-          <button type="button" class="btn btn-red" data-action="certificate">Abrir aba Certificados</button>
+          ${
+            unlocked
+              ? `<button type="button" class="btn btn-red" data-action="certificate">Abrir aba Certificados</button>`
+              : `<button type="button" class="btn btn-red" data-action="courses">Continuar módulos</button>`
+          }
           <button type="button" class="btn btn-outline-dark" data-action="open-memorial" data-course="massas-italianas">Memorial Descritivo</button>
         </div>
       </section>`
@@ -2811,6 +2770,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       answers: [],
     };
     const bank = getCachedSanitizedBank('carbonara', 'exam') || undefined;
+    const certUnlocked = isCourseCertificateUnlocked();
     return renderCarbonaraTabCockpit(
       'exam',
       `<section class="result-card">
@@ -2819,15 +2779,15 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         <h2>${result.passed ? 'PARABÉNS! VOCÊ CONSEGUIU!' : 'Não desanime! Vamos revisar juntos e tentar novamente.'}</h2>
         <p>${
           result.passed
-            ? 'Você concluiu sua avaliação! Seu aprendizado merece ser comemorado.'
+            ? 'Você concluiu esta avaliação com aprovação!'
             : 'A nota mínima é 70%. Reveja as etapas e tente outra vez; novas tentativas estão liberadas.'
         }${result.bankVersion ? ` · Banco ${esc(result.bankVersion)}` : ''}</p>
         <div class="answer-review-list">
           ${renderAttemptAnswerReview(bank, result.answers, result.questionSnapshots, false)}
         </div>
         ${btn(
-          result.passed ? 'Ver certificado' : 'Revisar conteúdo',
-          result.passed ? 'certificate' : 'review',
+          result.passed ? (certUnlocked ? 'Ver certificado' : 'Continuar módulos') : 'Revisar conteúdo',
+          result.passed ? (certUnlocked ? 'certificate' : 'courses') : 'review',
           result.passed ? 'btn btn-saffron' : 'btn btn-outline-dark'
         )}
         ${btn('Tentar novamente', 'retry-exam', 'text-action')}
@@ -2843,49 +2803,18 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   }
 
   function certificate(): string {
-    const certUnlocked = canAccessCertificate();
-    const evaluated = evaluateMainCourseProgress();
-    if (!certUnlocked) {
-      const authed = isAuthenticatedUser();
-      const purchased = hasCourseOrAdminAccess();
-      const ctaAction = !authed ? 'open-login-modal' : !purchased ? 'payments' : 'courses';
-      const ctaLabel = !authed
-        ? 'Entrar na minha conta'
-        : !purchased
-          ? 'Ir para Pagamentos (Comprar curso)'
-          : 'Continuar Curso Massas Italianas';
-      const reasonCopy = !authed
-        ? 'A aba de Certificados permanece bloqueada até o login, aquisição do curso e conclusão integral de todos os 6 módulos de Massas Italianas.'
-        : !purchased
-          ? 'Você ainda não adquiriu o curso Massas Italianas. Conclua a compra e finalize os 6 módulos para desbloquear esta aba.'
-          : `Você concluiu ${evaluated.completedModulesCount} de ${evaluated.modules.length} módulos. A aba de Certificados será desbloqueada automaticamente após concluir e ser aprovado nos 6 módulos de Massas Italianas.`;
-      return `<main class="page-wrap cert-wrap-dark">
-        <img class="cert-backdrop-photo" src="${MEDIA.fervecKitchen}" alt="" aria-hidden="true">
-        <div class="cert-backdrop-shade" aria-hidden="true"></div>
-        <div class="cert-wood-tabletop" aria-hidden="true"></div>
-        ${courseBanner('certificate')}
-        <section class="certificate-page cert-showcase" style="max-width:760px;margin:28px auto;padding:34px 28px;border-radius:22px;background:#fffaf0;border:1px solid #d9c29c;color:#2c1d0f;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.3);">
-          <span class="eyebrow">🔒 ABA BLOQUEADA</span>
-          <h2 style="margin-top:8px;">Certificado liberado após concluir o curso</h2>
-          <p style="margin:12px auto 22px;max-width:560px;line-height:1.6;">${esc(reasonCopy)}</p>
-          <div class="lesson-actions" style="justify-content:center;flex-wrap:wrap;gap:12px;">
-            <button type="button" class="btn btn-red" data-action="${ctaAction}">${ctaLabel}</button>
-            <button type="button" class="btn btn-outline-dark" data-action="progress">Ver Meu Progresso</button>
-          </div>
-        </section>
-        <div class="cert-outside-meta">
-          ${footerNote()}
-        </div>
-      </main>`;
-    }
-
     const { modules } = getAllModulesSummary();
-    const isSupabaseUser = userProfile?.authSource === 'supabase';
-    const isDevAdmin = Boolean(
-      isAdminUser() || (isSupabaseUser && workspaceData?.permissions?.canBypassExamForCertificates)
-    );
+    const isOfflineMode = PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED;
+    const isSupabaseUser = !isOfflineMode && userProfile?.authSource === 'supabase';
+    const isDevAdmin = isOfflineMode
+      ? canShowAdminPanelLink()
+      : Boolean(isSupabaseUser && workspaceData?.permissions?.canBypassExamForCertificates);
     const allServerCourses = Array.isArray(workspaceData?.courses) ? workspaceData!.courses : [];
-    const devCourses = isDevAdmin ? allServerCourses : [];
+    const devCourses = isDevAdmin
+      ? allServerCourses.length > 0
+        ? allServerCourses
+        : [{ id: 'massas-italianas', slug: 'massas-italianas', title: 'Massas Italianas', cuisine: 'italiana', level: 'Todos', workloadLabel: computeCourseWorkloadLabel(modules.map((m) => m.duration)) }]
+      : [];
     const activeSlug = isDevAdmin
       ? selectedDevCertCourseSlug || workspaceData?.course?.slug || 'massas-italianas'
       : 'massas-italianas';
@@ -2910,13 +2839,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           (activeCourseObj ? c.course_id === activeCourseObj.id : false)
       ) || (activeSlug === 'massas-italianas' ? issuedCertificate : null);
 
-    const hasServerEligibility = Boolean(
-      isDevAdmin ||
-        (isSupabaseUser && (workspaceData?.eligibleForCertificate || activeCertRecord)) ||
-        isFullCourseCompletedForCertificate(evaluated)
-    );
-    const localPassed = isFullCourseCompletedForCertificate(evaluated);
-
+    const hasUnlocked = isCourseCertificateUnlocked();
     const workloadLabel =
       activeCertRecord?.workloadLabel ||
       activeCourseObj?.workloadLabel ||
@@ -2928,21 +2851,25 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       activeCertRecord?.student_name_snapshot ||
       workspaceData?.profile?.full_name ||
       userProfile?.fullName ||
-      '';
+      (isDevAdmin ? 'FerveC Gastronomia' : '');
     const certCpfMasked =
       activeCertRecord?.cpfMasked ||
       workspaceData?.profile?.cpf_masked ||
       userProfile?.cpfMasked ||
-      '';
+      '***.***.***-**';
+    const todayBr = formatBrDate(new Date().toISOString());
     const certCompletionDate =
       activeCertRecord?.completionDate ||
       (activeSlug === 'massas-italianas' ? workspaceData?.completionDate : '') ||
-      (isDevAdmin ? formatBrDate(new Date().toISOString()) : '') ||
-      '';
-    const certIssuedDate = activeCertRecord?.issuedDate || '';
-    const certCode = activeCertRecord?.certificate_code || '';
+      (hasUnlocked ? todayBr : '');
+    const certIssuedDate = activeCertRecord?.issuedDate || (hasUnlocked && isOfflineMode ? todayBr : '');
+    const certCode =
+      activeCertRecord?.certificate_code ||
+      (hasUnlocked && isOfflineMode
+        ? `FC-2026-${String(userProfile?.id || 'ADMIN').replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || 'FERVEC'}`
+        : '');
 
-    const showLiveFields = hasServerEligibility && Boolean(certStudentName);
+    const showLiveFields = hasUnlocked && Boolean(certStudentName);
     const showCustomCoursePill =
       showLiveFields && activeCourseTitle.toLowerCase() !== 'massas italianas';
 
@@ -2982,7 +2909,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           <p class="certificate-sub">Todo aprendizado merece ser celebrado!</p>
         </div>
 
-        <div class="cert-parchment-frame ${hasServerEligibility ? 'ready' : 'pending'}">
+        <div class="cert-parchment-frame ${hasUnlocked ? 'ready' : 'pending'}">
           <img
             class="cert-official-art"
             src="/assets/aistudio/WhatsApp_Image_2026-11-13_at_03.23.24__1__ca35213d.jpeg"
@@ -3000,7 +2927,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
                       : ''
                   }
                   <div class="cert-field-workload" data-cert-field="workload">${esc(workloadLabel)}</div>
-                  <div class="cert-field-cpf" data-cert-field="cpf">${esc(certCpfMasked || '***.***.***-**')}</div>
+                  <div class="cert-field-cpf" data-cert-field="cpf">${esc(certCpfMasked)}</div>
                   <div class="cert-field-date" data-cert-field="completion-date">${esc(certCompletionDate || certIssuedDate)}</div>
                   ${
                     certCode
@@ -3041,34 +2968,27 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           </span>
           <div>
             <strong>${
-              hasServerEligibility
+              hasUnlocked
                 ? certCode
                   ? `Certificado oficial (${esc(certCode)})`
                   : isDevAdmin
                     ? 'Permissão administrativa de emissão liberada.'
-                    : 'Certificado oficial'
-                : !isSupabaseUser && localPassed
-                  ? 'Certificado oficial · Prévia local aprovada'
-                  : 'Certificado oficial'
+                    : 'Certificado oficial liberado'
+                : 'Certificado oficial'
             }</strong>
             <p>${
-              hasServerEligibility
+              hasUnlocked
                 ? `Titular: ${esc(certStudentName)} · CPF ${esc(certCpfMasked)} · Curso: ${esc(
                     activeCertRecord?.course_title_snapshot || activeCourseTitle
-                  )} (${esc(workloadLabel)}). Válido para comprovação de conclusão do curso com registro digital.`
-                : isSupabaseUser
-                  ? `Para liberar a emissão do certificado em PDF, conclua um módulo do curso e alcance pelo menos ${PASSING_SCORE_PERCENT}% de aproveitamento na prova correspondente.`
-                  : 'Válido para comprovação de conclusão do curso na FerveC Gastronomia após autenticação e aprovação na avaliação.'
+                  )} (${esc(workloadLabel)}). Conclusão integral dos 6 módulos confirmada. Clique em "Baixar Certificado (PDF)" acima.`
+                : `Para liberar a emissão do certificado em PDF, conclua todos os 6 módulos obrigatórios com aproveitamento mínimo de ${PASSING_SCORE_PERCENT}% nas provas.`
             }</p>
             ${
               isDevAdmin
                 ? `<div class="cert-dev-course-row">
-                    <label for="dev-cert-course-select">Conta administrativa vinculada (${esc(workspaceData?.profile?.email || userProfile?.email || '')}) — Curso:</label>
+                    <label for="dev-cert-course-select">Conta administrativa autorizada (${esc(userProfile?.email || AUTHORIZED_ADMIN_EMAIL)}) — Curso:</label>
                     <select id="dev-cert-course-select" class="cert-dev-course-select" data-action="select-dev-cert-course">
-                      ${(devCourses.length > 0
-                        ? devCourses
-                        : [{ slug: 'massas-italianas', title: 'Massas Italianas', workloadLabel }]
-                      )
+                      ${devCourses
                         .map(
                           (c) =>
                             `<option value="${esc(c.slug)}" ${c.slug === activeSlug ? 'selected' : ''}>${esc(c.title)}${c.workloadLabel ? ` (${esc(c.workloadLabel)})` : ''}</option>`
@@ -3082,55 +3002,67 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
                 : ''
             }
           </div>
-          <span class="status-chip ${hasServerEligibility ? 'is-confirmed' : ''}">
-            <i aria-hidden="true">${hasServerEligibility ? '✓' : '•'}</i>
-            <span>${
-              hasServerEligibility
-                ? 'Conclusão confirmada'
-                : isSupabaseUser
-                  ? 'Aprovação pendente'
-                  : isSupabaseConfigured()
-                    ? 'Entre na conta'
-                    : 'Supabase pendente'
-            }</span>
+          <span class="status-chip ${hasUnlocked ? 'is-confirmed' : ''}">
+            <i aria-hidden="true">${hasUnlocked ? '✓' : '🔒'}</i>
+            <span>${hasUnlocked ? 'Conclusão confirmada' : 'Conclusão pendente'}</span>
           </span>
         </div>
 
         <details class="cert-registry-drawer" ${isDevAdmin || issuedList.length > 0 ? 'open' : ''}>
           <summary>
-            <span>Registro oficial no banco de dados</span>
-            <span class="cert-registry-count">${issuedList.length} ${issuedList.length === 1 ? 'certificado' : 'certificados'}</span>
+            <span>Registro de certificados</span>
+            <span class="cert-registry-count">${issuedList.length || (hasUnlocked ? 1 : 0)} ${issuedList.length === 1 || (issuedList.length === 0 && hasUnlocked) ? 'certificado' : 'certificados'}</span>
           </summary>
-        <section class="cert-registry-card" aria-label="Certificados emitidos no banco de dados">
+        <section class="cert-registry-card" aria-label="Certificados emitidos">
           <div class="cert-registry-head">
             <div>
-              <span class="eyebrow">REGISTRO OFICIAL NO BANCO DE DADOS</span>
+              <span class="eyebrow">CERTIFICADO DO CURSO</span>
               <h3>Certificados emitidos</h3>
-              <p>Os registros abaixo refletem diretamente os dados do seu cadastro, curso concluído, carga horária calculada em minutos e emissões salvas no Supabase.</p>
+              <p>Os dados refletem seu cadastro, o curso concluído, a carga horária oficial e a emissão em PDF.</p>
             </div>
-            <span class="cert-registry-count">${issuedList.length} ${issuedList.length === 1 ? 'certificado' : 'certificados'}</span>
+            <span class="cert-registry-count">${issuedList.length || (hasUnlocked ? 1 : 0)} ${issuedList.length === 1 || (issuedList.length === 0 && hasUnlocked) ? 'certificado' : 'certificados'}</span>
           </div>
           ${
-            !isSupabaseUser
-              ? `<div class="cert-registry-empty">
-                  <p>${
-                    isSupabaseConfigured()
-                      ? 'Entre na sua conta autenticada para carregar os certificados emitidos diretamente do banco de dados.'
-                      : 'Conexão com o banco Supabase ainda não configurada neste ambiente (defina VITE_SUPABASE_URL e VITE_SUPABASE_PUBLISHABLE_KEY nas variáveis/Secrets do servidor para conectar sua conta administrativa ou de aluno).'
-                  }</p>
-                  <div class="cert-registry-empty-actions">
-                    <button type="button" class="btn btn-red" data-action="${isSupabaseConfigured() ? 'open-login-modal' : 'account'}">${isSupabaseConfigured() ? 'Entrar na minha conta' : 'Ir para Minha conta'}</button>
-                    <button type="button" class="btn btn-outline-dark" data-action="create-profile">Criar cadastro</button>
-                  </div>
+            !isSupabaseUser && hasUnlocked
+              ? `<div class="cert-table-scroll">
+                  <table class="cert-registry-table">
+                    <thead>
+                      <tr>
+                        <th>Nome completo do aluno</th>
+                        <th>CPF</th>
+                        <th>Curso</th>
+                        <th>Data de conclusão</th>
+                        <th>Carga horária</th>
+                        <th>Certificado</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr data-cert-code="${esc(certCode)}">
+                        <td data-label="Nome completo">${esc(certStudentName)}</td>
+                        <td data-label="CPF">${esc(certCpfMasked)}</td>
+                        <td data-label="Curso"><strong>${esc(activeCourseTitle)}</strong></td>
+                        <td data-label="Data de conclusão">${esc(certCompletionDate || todayBr)}</td>
+                        <td data-label="Carga horária">${esc(workloadLabel)}</td>
+                        <td data-label="Certificado">
+                          <div class="cert-cell-actions">
+                            <span class="cert-code-pill">${esc(certCode || 'FC-OFICIAL')}</span>
+                            <div class="cert-row-actions">
+                              <button type="button" class="btn btn-red cert-row-btn" data-action="generate-cert-pdf" ${certPdfBusy ? 'disabled' : ''}>
+                                ${certPdfBusy ? 'Gerando...' : 'Baixar PDF'}
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>`
               : issuedList.length === 0
                 ? `<div class="cert-registry-empty">
                     <p>${
-                      hasServerEligibility
-                        ? isDevAdmin
-                          ? 'Conta administrativa pronta! Clique em "Gerar certificado em PDF" acima (ou "Emitir e baixar PDF agora") para emitir imediatamente, atualizar esta tabela e baixar o PDF com seu nome.'
-                          : 'Sua aprovação está confirmada. Clique em "Gerar certificado em PDF" acima para registrar seu certificado no banco de dados e vê-lo listado aqui imediatamente.'
-                        : 'Nenhum certificado emitido ainda. Ao cumprir os requisitos de conclusão e clicar em "Gerar certificado em PDF", seu certificado aparecerá automaticamente nesta tabela.'
+                      hasUnlocked
+                        ? 'Conclusão confirmada! Clique em "Baixar Certificado (PDF)" acima para emitir seu certificado.'
+                        : 'Nenhum certificado emitido ainda. Ao concluir todos os 6 módulos do curso, seu certificado será liberado automaticamente.'
                     }</p>
                   </div>`
                 : `<div class="cert-table-scroll">
@@ -3241,7 +3173,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           </div>
           <div class="progress-course-meter">
             <strong>${evaluated.overallPct}%</strong>
-            <button type="button" class="btn btn-red" data-action="certificate">${canAccessCertificate() ? 'Certificados' : '🔒 Certificados'}</button>
+            <button type="button" class="btn btn-red" data-action="certificate">${isCourseCertificateUnlocked() ? 'Certificados' : 'Certificados 🔒'}</button>
           </div>
         </article>
         <article class="progress-course-card is-planned-course">
@@ -3268,7 +3200,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
             const workDone = Boolean(evalMod?.workCompleted);
             const revDone = Boolean(evalMod?.reviewCompleted);
             const examUnlocked = Boolean(evalMod?.examUnlocked);
-            const certUnlocked = Boolean(evalMod?.certificateUnlocked);
+            const fullCourseCertUnlocked = isCourseCertificateUnlocked();
             const isLocked = Boolean(evalMod?.isLocked);
 
             let subPanel = '';
@@ -3310,10 +3242,10 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
                               : 'Bloqueado (aula + revisão)'
                         }</small></div>
                       </button>
-                      <button type="button" class="progress-sub-chip ${!certUnlocked ? 'is-locked' : ''}" data-action="certificate">
-                        <span>${certUnlocked ? '🎓' : '🔒'}</span>
+                      <button type="button" class="progress-sub-chip ${!fullCourseCertUnlocked ? 'is-locked' : ''}" data-action="certificate">
+                        <span>${fullCourseCertUnlocked ? '🎓' : '🔒'}</span>
                         <div><strong>Certificado</strong><small>${
-                          certUnlocked ? 'Desbloqueado' : 'Bloqueado até aprovação'
+                          fullCourseCertUnlocked ? 'Desbloqueado' : 'Bloqueado (concluir 6 módulos)'
                         }</small></div>
                       </button>
                     </div>
@@ -3470,16 +3402,16 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   }
 
   function adminPage(): string {
-    if (!isAdminUser()) {
+    if (!canShowAdminPanelLink()) {
       return `<main class="page-wrap">
         <section class="account-page">
           <div class="account-avatar">🔒</div>
-          <span class="eyebrow">ACESSO RESTRITO</span>
-          <h1>Painel Administrativo</h1>
-          <p>Este painel é exclusivo para o administrador oficial da FerveC Gastronomia após autenticação com a conta ADM cadastrada no banco de dados.</p>
+          <span class="eyebrow">ÁREA RESTRITA</span>
+          <h1>Acesso administrativo restrito</h1>
+          <p>Este painel é exclusivo da conta administrativa autorizada da FerveC Gastronomia.</p>
           <div class="lesson-actions" style="justify-content:center;flex-wrap:wrap;">
-            ${!isAuthenticatedUser() ? btn('Entrar na conta', 'open-login-modal', 'btn btn-red') : ''}
             ${btn('Voltar para Minha conta', 'account', 'btn btn-outline-dark')}
+            ${btn('Ir para Início', 'home', 'btn btn-red')}
           </div>
         </section>
         ${footerNote()}
@@ -3498,8 +3430,8 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       renderAdminDashboard({
         activeTab: adminActiveTab,
         mobileMenuOpen: adminMobileMenuOpen,
-        adminDisplayName: userProfile?.fullName || 'Operador Admin (Prévia)',
-        adminEmail: userProfile?.email || 'fervecrgastronomia@gmail.com',
+        adminDisplayName: userProfile?.fullName || 'Administrador FerveC',
+        adminEmail: userProfile?.email || AUTHORIZED_ADMIN_EMAIL,
         accounts,
         coupons,
         demoOrders,
@@ -3521,7 +3453,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       const initial = esc(userProfile.fullName.trim().charAt(0).toUpperCase() || 'F');
       const isSupabase =
         !PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED && userProfile.authSource === 'supabase';
-      const hasCourse = hasCourseOrAdminAccess();
+      const hasCourse = hasProvisionalCourseEntitlement(userProfile.email, 'massas-italianas');
       const isAdmin = canShowAdminPanelLink();
       const localOrders = listProvisionalDemoOrders().filter(
         (o) =>
@@ -3545,9 +3477,9 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
             <div>
               <strong>Conta ativa (${userProfile.age} anos · 1 sessão simultânea)</strong>
               <small>${
-                hasCourse
+                hasCourse || paymentSummary.isEnrolled
                   ? 'Curso de Massas Italianas liberado na Biblioteca Interativa.'
-                  : 'Acesso à Biblioteca Interativa requer aquisição do curso em Pagamentos.'
+                  : 'Acesso à Biblioteca Interativa requer aquisição do curso em Pagamentos (ou cupom de 100% na Fase 1).'
               }</small>
             </div>
           </div>
@@ -3599,7 +3531,11 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         <div class="lesson-actions" style="justify-content:center;flex-wrap:wrap;">
           ${btn('Criar Cadastro', 'create-profile', 'btn btn-red')}
           ${btn('Já tenho conta (Entrar)', 'open-login-modal', 'btn btn-outline-dark')}
-          ${btn('Ver meus cursos', 'courses', 'btn btn-outline-dark')}
+          ${btn(
+            state.demo ? 'Ver meus cursos' : 'Explorar modo demonstração',
+            state.demo ? 'courses' : 'demo-entry',
+            'btn btn-outline-dark'
+          )}
         </div>
         ${
           state.demo
@@ -3633,7 +3569,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           <article class="help-contact-card">
             <span class="help-contact-icon" aria-hidden="true">⚖</span>
             <strong>Arrependimento (Art. 49 CDC) &amp; LGPD</strong>
-            <p>Fornecedor/Controlador: ${esc(SUPPLIER_IDENTITY.civilName)} (Pessoa Física · CPF ${esc(SUPPLIER_IDENTITY.cpfFormatted)}). Cancelamentos em até 7 dias corridos e pedidos LGPD podem ser feitos em Minha Conta ou por e-mail.</p>
+            <p>Cancelamentos em até 7 dias corridos e solicitações relacionadas à proteção de dados (LGPD) podem ser realizados em Minha Conta ou pelo canal oficial. Detalhes completos na Política de Privacidade.</p>
             <button type="button" class="btn btn-outline-dark" data-action="account">Ir para Minha Conta</button>
           </article>
         </div>
@@ -4149,43 +4085,39 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     } else if (recipeTab === 'exam') {
       tabBody = recipeQuiz(r, prog, 'exam');
     } else if (recipeTab === 'certificate') {
-      const unlocked = canAccessCertificate();
+      const certReady = isCourseCertificateUnlocked();
       const evaluated = evaluateMainCourseProgress();
-      const isSupabaseUser = userProfile?.authSource === 'supabase';
-      const isDevAdmin = Boolean(
-        isAdminUser() || (isSupabaseUser && workspaceData?.permissions?.canBypassExamForCertificates)
-      );
-      tabBody = !unlocked
-        ? `<section class="certificate-page" style="margin-top:24px">
-            <span class="eyebrow">🔒 ABA DE CERTIFICADO BLOQUEADA</span>
-            <h2>Conclua todo o curso Massas Italianas para desbloquear</h2>
-            <p>A emissão e visualização do certificado são liberadas somente após concluir e ser aprovado em todos os 6 módulos do curso (${evaluated.completedModulesCount} de ${evaluated.modules.length} concluídos).</p>
-            <div class="lesson-actions" style="justify-content:flex-start;flex-wrap:wrap;">
-              <button type="button" class="btn btn-red" data-action="progress">Ver Meu Progresso</button>
-              <button type="button" class="btn btn-outline-dark" data-action="courses">Voltar para Meus Cursos</button>
-            </div>
-          </section>`
-        : `<section class="certificate-page" style="margin-top:24px">
-            <span class="eyebrow">SEU CERTIFICADO</span>
-            <h2>Todo aprendizado merece ser celebrado!</h2>
-            <p>${
-              isDevAdmin
-                ? 'Conta administrativa autenticada com acesso normal à área de certificados.'
-                : 'Todos os 6 módulos do curso Massas Italianas concluídos e aprovação registrada. Seu certificado já está liberado.'
-            }</p>
-            <div class="certificate-note" style="margin-top:18px">
-              <strong>${
-                issuedCertificate
-                  ? `Certificado emitido · Código ${esc(issuedCertificate.certificate_code)}`
-                  : 'Certificado liberado!'
-              }</strong>
-              <p>Na aba Certificados você visualiza o modelo oficial com seus dados do cadastro e pode baixar o arquivo em PDF.</p>
-            </div>
-            <div class="lesson-actions" style="justify-content:flex-start;flex-wrap:wrap;">
-              <button type="button" class="btn btn-red" data-action="certificate">Abrir aba Certificados</button>
-              <button type="button" class="btn btn-outline-dark" data-action="open-memorial" data-course="massas-italianas">Memorial Descritivo</button>
-            </div>
-          </section>`;
+      tabBody = `<section class="certificate-page" style="margin-top:24px">
+        <span class="eyebrow">SEU CERTIFICADO</span>
+        <h2>Todo aprendizado merece ser celebrado!</h2>
+        <p>${
+          certReady
+            ? 'Todos os 6 módulos do curso foram concluídos com aprovação. Seu certificado oficial já está liberado para visualização e download em PDF.'
+            : `Você concluiu ${evaluated.completedModulesCount} de ${evaluated.modules.length} módulos. O certificado só é desbloqueado após concluir integralmente todos os ${evaluated.modules.length} módulos do curso (etapas, trabalho, revisão e prova >= ${PASSING_SCORE_PERCENT}%).`
+        }</p>
+        <div class="certificate-note" style="margin-top:18px">
+          <strong>${
+            certReady && issuedCertificate
+              ? `Certificado emitido · Código ${esc(issuedCertificate.certificate_code)}`
+              : certReady
+                ? 'Certificado liberado para emissão em PDF.'
+                : 'Emissão oficial automática após conclusão integral.'
+          }</strong>
+          <p>${
+            certReady
+              ? 'Na aba Certificados você visualiza o certificado oficial com seus dados do cadastro e pode baixar o arquivo em PDF.'
+              : 'Conclua todos os 6 módulos do curso em Meus Cursos para liberar automaticamente seu certificado.'
+          }</p>
+        </div>
+        <div class="lesson-actions" style="justify-content:flex-start;flex-wrap:wrap;">
+          ${
+            certReady
+              ? `<button type="button" class="btn btn-red" data-action="certificate">Abrir aba Certificados</button>`
+              : `<button type="button" class="btn btn-red" data-action="courses">Voltar aos módulos</button>`
+          }
+          <button type="button" class="btn btn-outline-dark" data-action="open-memorial" data-course="massas-italianas">Memorial Descritivo</button>
+        </div>
+      </section>`;
     } else {
       const voiceText = `${r.title}, etapa ${index + 1}: ${step[0]}. ${step[1]} ${step[2]}`;
       const stepVisual = getStageVisual(r.id, index);
@@ -5237,11 +5169,16 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     cuisinesMenuOpen = false;
     accountMenuOpen = false;
     portalMenuOpen = false;
-    if (next === 'admin' && !isAdminUser()) {
-      showToast('Acesso restrito ao administrador oficial.', 'warning');
-      route = 'account';
-      syncHashForRoute(route);
-      render();
+    if (next === 'admin' && !canShowAdminPanelLink()) {
+      toast.warning('Acesso administrativo restrito', 'Esta área é exclusiva da conta administrativa autorizada.');
+      next = 'home';
+    }
+    if ((next === 'courses' || next === 'course') && !hasUserAcquiredAnyCourse()) {
+      toast.info('Nenhum curso adquirido ainda', 'Conheça nossos cursos disponíveis para começar.');
+      next = 'sales';
+    }
+    if ((next === 'certificate' || next === 'carbonara-cert') && !isCourseCertificateUnlocked()) {
+      openCertificateLockedModal();
       return;
     }
     if (next === 'payments' && !isAuthenticatedUser()) {
@@ -5249,10 +5186,31 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       openLoginModal('Entre na sua conta ou crie seu cadastro antes de selecionar a forma de pagamento.');
       return;
     }
-    if (['lesson', 'recipe', 'recipeReview', 'questions', 'review', 'exam'].includes(next)) {
-      if (!requireCourseAccessGate()) {
-        return;
-      }
+    if (next === 'account' && !state.demo) {
+      route = 'account';
+      syncHashForRoute(route);
+      render();
+      return;
+    }
+    if (next === 'progress' && !state.demo) {
+      route = 'progress';
+      syncHashForRoute(route);
+      render();
+      return;
+    }
+    if (next === 'certificate' && !state.demo) {
+      route = 'certificate';
+      syncHashForRoute(route);
+      render();
+      return;
+    }
+    if (next === 'questions' && !state.demo) {
+      openDemoModal('Para experimentar as perguntas, abra o curso em modo demonstração.');
+      return;
+    }
+    if (next === 'review' && !state.demo) {
+      openDemoModal('A revisão fica disponível no modo demonstração.');
+      return;
     }
     route = next;
     syncHashForRoute(route);
@@ -5269,7 +5227,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   }
 
   function startCourse() {
-    if (!requireCourseAccessGate()) return;
     stopChef();
     lessonTab = 'learn';
     state.demo = true;
@@ -5286,7 +5243,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   }
 
   function continueActiveCourse() {
-    if (!requireCourseAccessGate()) return;
     const { activeModule } = getAllModulesSummary();
     if (activeModule.id === 'carbonara') {
       startCourse();
@@ -5883,19 +5839,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   }
 
   async function executePaymentsPageCheckout(overrideMethod?: PaymentMethodChoice): Promise<void> {
-    if (!paymentsPreContractAccepted) {
-      paymentsUiStatus = 'refused';
-      paymentsStatusMessage =
-        'Antes de confirmar, marque a caixa de ciência dos Termos v1.1 e da Política de Privacidade (LGPD).';
-      toast.warning(
-        'Aceite obrigatório',
-        'Leia e marque a caixa de aceite dos Termos v1.1 antes de prosseguir.'
-      );
-      render();
-      $<HTMLInputElement>('#payments-precontract-checkbox')?.focus();
-      return;
-    }
-
     if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
       const method = overrideMethod || selectedPaymentMethod;
       selectedPaymentMethod = method;
@@ -6216,7 +6159,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         userProfile = restoredProfile;
         profileDraft = createInitialProfileDraft(restoredProfile);
         syncProgressScope(restoredProfile);
-        setPhase1AdminPreviewEnabled(false);
         closeModal();
         toast.success(
           `Bem-vindo(a) de volta, ${restoredProfile.fullName.split(' ')[0]}!`,
@@ -6225,16 +6167,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         void hydratePaymentsSummary(true);
         if (pendingPaymentRedirect) {
           pendingPaymentRedirect = false;
-          pendingCourseAccessAfterLogin = false;
           go('payments');
-        } else if (pendingCourseAccessAfterLogin) {
-          pendingCourseAccessAfterLogin = false;
-          if (!hasCourseOrAdminAccess()) {
-            showToast('Adquira o curso para liberar os módulos.', 'warning');
-            go('payments');
-          } else {
-            render();
-          }
         } else {
           render();
         }
@@ -6316,7 +6249,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       );
       if (pendingPaymentRedirect) {
         pendingPaymentRedirect = false;
-        pendingCourseAccessAfterLogin = false;
         go('payments');
       } else {
         render();
@@ -6324,14 +6256,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       void hydratePaymentsSummary(true);
       void hydrateAuthenticatedWorkspace().then(() => {
         void ensureProtectedCourseContentLoaded();
-        if (pendingCourseAccessAfterLogin) {
-          pendingCourseAccessAfterLogin = false;
-          if (!hasCourseOrAdminAccess()) {
-            showToast('Adquira o curso para liberar os módulos.', 'warning');
-            go('payments');
-            return;
-          }
-        }
         if (pendingCertificateIssueAfterLogin) {
           pendingCertificateIssueAfterLogin = false;
           void handleGenerateCertificatePdf();
@@ -6516,21 +6440,62 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
   async function handleGenerateCertificatePdf() {
     if (certPdfBusy) return;
-    if (!canAccessCertificate()) {
-      showModal(
-        'Certificado bloqueado',
-        'A aba de certificados e a emissão em PDF ficam bloqueadas para alunos até a conclusão completa dos 6 módulos do curso Massas Italianas.'
-      );
-      return;
-    }
     closeModal();
 
     if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
       pendingCertificateIssueAfterLogin = false;
-      showModal(
-        'Emissão oficial disponível na Fase 2 (Supabase)',
-        'Nesta Fase 1 (sem conexão ao Supabase), o progresso e a elegibilidade do certificado funcionam localmente para avaliação. A geração oficial com assinatura em banco de dados e PDF no servidor será ativada na Fase 2.'
-      );
+      if (!isCourseCertificateUnlocked()) {
+        openCertificateLockedModal();
+        return;
+      }
+      const isAdminAccount = canShowAdminPanelLink();
+      const studentName =
+        (userProfile?.fullName || '').trim() || (isAdminAccount ? 'FerveC Gastronomia' : '');
+      if (!studentName) {
+        openLoginModal('Entre na sua conta para preencher seu nome e gerar o certificado em PDF.');
+        return;
+      }
+
+      const evaluated = evaluateMainCourseProgress();
+      const todayBr = formatBrDate(new Date().toISOString());
+      const certCode = `FC-2026-${String(userProfile?.id || 'ADMIN').replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || 'FERVEC'}`;
+      certPdfBusy = true;
+      render();
+      try {
+        const pdfRes = await renderLocalCertificatePdfBlob({
+          studentName,
+          studentEmail: userProfile?.email || (isAdminAccount ? AUTHORIZED_ADMIN_EMAIL : ''),
+          cpfMasked: userProfile?.cpfMasked || '***.***.***-**',
+          courseTitle: evaluated.courseTitle || 'Massas Italianas',
+          workloadLabel: computeCourseWorkloadLabel(
+            PUBLIC_MODULES.map((m) => m.duration)
+          ),
+          completionDate: todayBr,
+          certificateCode: certCode,
+          completedModules: evaluated.modules.map((m) => ({
+            id: m.id,
+            lessonCompleted: m.lessonCompleted,
+            workCompleted: m.workCompleted,
+            reviewCompleted: m.reviewCompleted,
+            examPassed: m.examPassed,
+            latestExamScore: m.latestExamScore,
+          })),
+        });
+        if (!pdfRes.ok || !pdfRes.blob) {
+          const pdfErr = pdfRes.error || 'Não foi possível gerar o certificado em PDF.';
+          toast.error('Erro ao gerar certificado PDF', pdfErr);
+          showModal('Não foi possível baixar o PDF', pdfErr);
+          return;
+        }
+        triggerBlobDownload(
+          pdfRes.blob,
+          pdfRes.filename || `certificado-fervec-${certCode}.pdf`
+        );
+        toast.success('Certificado em PDF gerado!', `Código ${certCode} pronto para download.`);
+      } finally {
+        certPdfBusy = false;
+        render();
+      }
       return;
     }
 
@@ -6699,7 +6664,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       render();
       return;
     }
-    if (userProfile?.authSource !== 'supabase') {
+    if (!isAuthenticatedUser() && !(PHASE_1_OFFLINE_ONLY && state.demo)) {
       openLoginModal('Entre na sua conta para registrar e validar seu trabalho prático.');
       return;
     }
@@ -6771,7 +6736,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
   async function submitExam() {
     if (examSubmitting) return;
-    if (userProfile?.authSource !== 'supabase') {
+    if (!isAuthenticatedUser() && !(PHASE_1_OFFLINE_ONLY && state.demo)) {
       openLoginModal('Entre na sua conta com matrícula ativa para enviar a avaliação oficial.');
       return;
     }
@@ -7045,7 +7010,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
           userProfile = localProfile;
           syncProgressScope(localProfile);
-          setPhase1AdminPreviewEnabled(unified.role === 'admin');
           state.demo = true;
           persist();
           profileJustCreated = true;
@@ -7231,15 +7195,16 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
 
   function render() {
     stopTimerOnRouteChange();
-    if (route === 'admin' && !isAdminUser()) {
-      route = 'account';
+    if (route === 'admin' && !canShowAdminPanelLink()) {
+      route = 'home';
       syncHashForRoute(route);
     }
-    if (
-      ['lesson', 'recipe', 'recipeReview', 'questions', 'review', 'exam'].includes(route) &&
-      !hasCourseOrAdminAccess()
-    ) {
-      route = 'courses';
+    if ((route === 'courses' || route === 'course') && !hasUserAcquiredAnyCourse()) {
+      route = 'sales';
+      syncHashForRoute(route);
+    }
+    if ((route === 'certificate' || route === 'carbonara-cert') && !isCourseCertificateUnlocked()) {
+      route = hasUserAcquiredAnyCourse() ? 'progress' : 'sales';
       syncHashForRoute(route);
     }
     if (route === 'payments' && !isAuthenticatedUser()) {
@@ -7328,7 +7293,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           appliedCoupon: appliedPaymentCoupon,
           couponFeedback: paymentCouponFeedback,
           isPhase1Offline: PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED,
-          preContractAccepted: paymentsPreContractAccepted,
         }),
       memorial: memorialPage,
       progress: progressPage,
@@ -7550,9 +7514,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       paymentCouponInput = '';
       paymentCouponFeedback = null;
       render();
-    } else if (a === 'enable-admin-preview') {
-      showToast('Acesso restrito ao administrador oficial.', 'warning');
-      render();
     } else if (a === 'admin-tab') {
       adminActiveTab = (b.dataset.tab || 'overview') as AdminTabId;
       adminMobileMenuOpen = false;
@@ -7637,32 +7598,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       void executePaymentsPageCheckout('BOLETO');
     } else if (a === 'confirm-payment') {
       void executePaymentsPageCheckout();
-    } else if (a === 'download-contract-summary') {
-      const methodLabel = appliedPaymentCoupon?.isFree
-        ? `Cupom 100% (#${appliedPaymentCoupon.code})`
-        : selectedPaymentMethod === 'PIX'
-        ? 'Pix'
-        : selectedPaymentMethod === 'BOLETO'
-        ? 'Boleto bancário'
-        : 'Cartão de crédito';
-      const txt = buildPrintableContractText({
-        courseTitle: paymentSummary.courseTitle,
-        courseSlug: paymentSummary.courseSlug,
-        priceFormatted: paymentSummary.priceFormatted,
-        paymentMethodLabel: methodLabel,
-        studentName: userProfile?.fullName || 'Aluno não identificado',
-        studentEmail: userProfile?.email || 'Não informado',
-        environmentLabel:
-          PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED
-            ? 'Fase 1 Demonstrativa'
-            : paymentSummary.environment === 'sandbox'
-            ? 'Asaas Sandbox'
-            : 'Produção',
-        orderId: activeOrderId,
-      });
-      const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
-      triggerBlobDownload(blob, `resumo-contratual-fervec-${paymentSummary.courseSlug}.txt`);
-      toast.success('Resumo pré-contratual baixado!', 'Guarde este comprovante contratual.');
     } else if (a === 'request-withdrawal') {
       const orderId = b.dataset.orderId || '';
       if (!orderId) return;
@@ -7774,28 +7709,12 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
         showToast(`Memorial disponível em: ${shareUrl}`);
       }
     } else if (a === 'generate-cert-pdf' || a === 'cert-pdf-unavailable') {
-      if (!canAccessCertificate()) {
-        go('certificate');
-        return;
-      }
       void handleGenerateCertificatePdf();
     } else if (a === 'view-cert-pdf') {
-      if (!canAccessCertificate()) {
-        go('certificate');
-        return;
-      }
       void handleViewCertificatePdf(b.dataset.code || '');
     } else if (a === 'download-cert-pdf') {
-      if (!canAccessCertificate()) {
-        go('certificate');
-        return;
-      }
       void handleDownloadCertificatePdf(b.dataset.code || '');
     } else if (a === 'cert-print-unavailable') {
-      if (!canAccessCertificate()) {
-        go('certificate');
-        return;
-      }
       openModal(`<div class="modal-backdrop">
         <section class="modal" role="dialog" aria-modal="true" aria-labelledby="print-modal-title">
           <button class="modal-close" data-action="close-modal" aria-label="Fechar">×</button>
@@ -7826,7 +7745,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       expandedProgressId = expandedProgressId === id ? '' : id;
       render();
     } else if (a === 'open-recipe') {
-      if (!requireCourseAccessGate()) return;
       selectedRecipeId = b.dataset.recipe || 'alfredo';
       state.lastModuleId = selectedRecipeId;
       state.demo = true;
@@ -7837,7 +7755,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       persist();
       go('recipe');
     } else if (a === 'open-recipe-tab') {
-      if (!requireCourseAccessGate()) return;
       selectedRecipeId = b.dataset.recipe || 'alfredo';
       state.lastModuleId = selectedRecipeId;
       state.demo = true;
@@ -7847,6 +7764,10 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       const tab = b.dataset.tab || 'lesson';
       if (pubMod && pubMod.id !== 'carbonara') {
         const p = recipeProgressFor(pubMod.id);
+        if (tab === 'certificate' && !isCourseCertificateUnlocked()) {
+          openCertificateLockedModal();
+          return;
+        }
         if (tab === 'exam' && (p.done.length < totalSteps || !p.reviewDone)) {
           showModal(
             'Prova bloqueada até concluir o módulo',
@@ -7860,17 +7781,13 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       persist();
       go('recipe');
     } else if (a === 'recipe-tab') {
-      if (!requireCourseAccessGate()) return;
       const pubMod = getPublicModule(selectedRecipeId);
       const r = getProtectedExtraRecipe(selectedRecipeId);
       const totalSteps = r?.steps.length || pubMod?.totalLessonSteps || 6;
       if (pubMod && pubMod.id !== 'carbonara') {
         const p = recipeProgressFor(pubMod.id);
-        if (b.dataset.tab === 'certificate' && !canAccessCertificate()) {
-          showModal(
-            'Certificado bloqueado até concluir todo o curso',
-            'A aba de certificados é liberada somente após a conclusão completa de todos os 6 módulos do curso Massas Italianas.'
-          );
+        if (b.dataset.tab === 'certificate' && !isCourseCertificateUnlocked()) {
+          openCertificateLockedModal();
           return;
         }
         if (b.dataset.tab === 'exam' && (p.done.length < totalSteps || !p.reviewDone)) {
@@ -7959,7 +7876,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           persist();
           render();
         } else {
-          if (userProfile?.authSource !== 'supabase') {
+          if (!isAuthenticatedUser()) {
             openLoginModal('Entre na sua conta para registrar e validar seu trabalho prático.');
             return;
           }
@@ -8046,7 +7963,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       const pubMod = getPublicModule(selectedRecipeId);
       const r = getProtectedExtraRecipe(selectedRecipeId);
       if (pubMod && pubMod.id !== 'carbonara') {
-        if (userProfile?.authSource !== 'supabase') {
+        if (!isAuthenticatedUser()) {
           openLoginModal('Entre na sua conta com matrícula ativa para enviar a prova oficial.');
           return;
         }
@@ -8175,22 +8092,9 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     } else if (a === 'recipe-review') go('recipeReview');
     else if (a === 'recipe-back') go('recipe');
     else if (a === 'lesson' || a === 'start-course') startCourse();
-    else if (a === 'carbonara-cert') {
-      if (!canAccessCertificate()) {
-        showModal(
-          'Certificado bloqueado até concluir todo o curso',
-          'A aba de certificados é liberada somente após a conclusão completa de todos os 6 módulos do curso Massas Italianas.'
-        );
-        return;
-      }
-      go('carbonara-cert');
-    }
+    else if (a === 'carbonara-cert') go('carbonara-cert');
     else if (a === 'account') go('account');
     else if (a === 'admin') {
-      if (!isAdminUser()) {
-        showToast('Acesso restrito ao administrador oficial.', 'warning');
-        return;
-      }
       go('admin');
       if (!adminTelemetryLoaded && !PHASE_1_OFFLINE_ONLY && SUPABASE_CONNECTED) {
         adminTelemetryLoaded = true;
@@ -8272,7 +8176,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     } else if (a === 'accept-terms-from-modal') {
       profileDraft.acceptTerms = true;
       delete profileErrors.acceptTerms;
-      paymentsPreContractAccepted = true;
       const termsCheckbox = $<HTMLInputElement>('#cadastro-terms');
       if (termsCheckbox) {
         termsCheckbox.checked = true;
@@ -8284,24 +8187,17 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           errEl.classList.remove('is-visible');
         }
       }
-      const payTermsCheckbox = $<HTMLInputElement>('#payments-precontract-checkbox');
-      if (payTermsCheckbox) {
-        payTermsCheckbox.checked = true;
-      }
       closeModal();
       toast.success(
         'Termos aceitos',
-        'A opção de aceite dos Termos v1.1 e Política de Privacidade foi marcada.'
+        'A opção "Concordo com os Termos de Condições e Política de Privacidade" foi marcada.'
       );
     }
     else if (a === 'progress') go('progress');
     else if (a === 'certificate') {
-      if (canAccessCertificate() && state.examAttempts.some((x) => x.passed)) {
-        examStatus = 'certificate';
-      }
+      if (state.examAttempts.some((x) => x.passed)) examStatus = 'certificate';
       go('certificate');
     } else if (a === 'exam') {
-      if (!requireCourseAccessGate()) return;
       if (!state.lessonFinished || !state.reviewDone) {
         showModal(
           'A prova será liberada depois da revisão.',
@@ -8477,7 +8373,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
           return;
         }
         if (!p.workFinished) {
-          if (userProfile?.authSource !== 'supabase') {
+          if (!isAuthenticatedUser()) {
             openLoginModal('Entre na sua conta para registrar e validar seu trabalho prático.');
             return;
           }
@@ -8537,7 +8433,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       persist();
       render();
     } else if (a === 'start-exam') {
-      if (!requireCourseAccessGate()) return;
       if (!state.lessonFinished || !state.reviewDone) {
         showModal(
           'Quase lá!',
@@ -8548,10 +8443,7 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
       examStatus = 'intro';
       persist();
       go('exam');
-    } else if (a === 'begin-exam') {
-      if (!requireCourseAccessGate()) return;
-      beginExam();
-    }
+    } else if (a === 'begin-exam') beginExam();
     else if (a === 'exam-answer') {
       state.examAnswers[state.examCurrent] = +(b.dataset.answer || 0);
       persist();
@@ -8589,12 +8481,9 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
     } else if (a === 'timer-start') timerStart();
     else if (a === 'timer-pause') timerPause();
     else if (a === 'timer-reset') timerReset();
-    else if (a === 'reset-demo') {
-      if (!requireCourseAccessGate()) return;
-      resetDemo();
-    } else if (a === 'demo-entry') {
+    else if (a === 'reset-demo') resetDemo();
+    else if (a === 'demo-entry') {
       closeModal();
-      if (!requireCourseAccessGate()) return;
       state.demo = true;
       persist();
       go('courses');
@@ -8618,10 +8507,6 @@ export function mountFervecApp(app: HTMLElement, modal: HTMLElement): () => void
   function changeHandler(e: Event) {
     const target = e.target as (HTMLSelectElement | HTMLInputElement) | null;
     if (!target) return;
-    if (target.dataset.paymentInput === 'preContractAccepted' && target instanceof HTMLInputElement) {
-      paymentsPreContractAccepted = target.checked;
-      return;
-    }
     if (target.dataset.paymentInput === 'cardInstallments') {
       const parsed = Number(target.value || 1);
       cardInstallmentsInput = Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;

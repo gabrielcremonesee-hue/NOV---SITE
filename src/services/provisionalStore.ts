@@ -371,15 +371,13 @@ export function appendProvisionalActivity(
 }
 
 export function isPhase1AdminPreviewEnabled(): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  return localStorage.getItem(PROVISIONAL_ADMIN_MODE_KEY) === '1';
+  return false;
 }
 
-export function setPhase1AdminPreviewEnabled(enabled: boolean): void {
+export function setPhase1AdminPreviewEnabled(_enabled: boolean): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    if (enabled) localStorage.setItem(PROVISIONAL_ADMIN_MODE_KEY, '1');
-    else localStorage.removeItem(PROVISIONAL_ADMIN_MODE_KEY);
+    localStorage.removeItem(PROVISIONAL_ADMIN_MODE_KEY);
   } catch {
     // ignore
   }

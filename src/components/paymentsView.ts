@@ -7,7 +7,6 @@ import {
   PaymentMethodChoice,
   PaymentUiStatus,
 } from '../utils/paymentCheckout';
-import { SUPPLIER_IDENTITY } from '../config/legalConfig';
 
 export interface AppliedPaymentCouponView {
   code: string;
@@ -35,7 +34,6 @@ export interface PaymentsViewOptions {
   appliedCoupon?: AppliedPaymentCouponView | null;
   couponFeedback?: { ok: boolean; message: string } | null;
   isPhase1Offline?: boolean;
-  preContractAccepted?: boolean;
 }
 
 function esc(x: unknown): string {
@@ -146,7 +144,6 @@ export function renderPaymentsPage(opts: PaymentsViewOptions): string {
     appliedCoupon = null,
     couponFeedback = null,
     isPhase1Offline = false,
-    preContractAccepted = false,
   } = opts;
 
   const caps = summary.capabilities;
@@ -408,22 +405,6 @@ export function renderPaymentsPage(opts: PaymentsViewOptions): string {
                 <strong class="payments-total-value">${esc(finalTotalFormatted)}</strong>
               </div>
 
-              <div class="payments-precontract-box" aria-label="Termos e resumo contratual">
-                <div class="payments-precontract-head">
-                  <strong>Termos e Condições de Contratação</strong>
-                  <button type="button" class="payments-contract-download-btn" data-action="download-contract-summary">Baixar resumo (.txt)</button>
-                </div>
-                <label class="payments-precontract-check" for="payments-precontract-checkbox">
-                  <input
-                    id="payments-precontract-checkbox"
-                    type="checkbox"
-                    data-payment-input="preContractAccepted"
-                    ${preContractAccepted ? 'checked' : ''}
-                  />
-                  <span>Li e concordo com os <button type="button" class="payments-inline-legal-link" data-action="open-terms-modal">Termos v${esc(SUPPLIER_IDENTITY.termsVersion)}</button> e a <button type="button" class="payments-inline-legal-link" data-action="open-privacy-modal">Política de Privacidade (LGPD)</button>.</span>
-                </label>
-              </div>
-
               <button
                 type="button"
                 class="payments-confirm-btn ${isProcessing ? 'is-processing' : ''} ${appliedCoupon?.isFree ? 'is-free-coupon' : ''}"
@@ -436,7 +417,7 @@ export function renderPaymentsPage(opts: PaymentsViewOptions): string {
 
               <div class="payments-security">
                 <span class="payments-security-icon">${ICONS.shieldCheck}</span>
-                <span>Seus dados são <span class="payments-underline">protegidos</span></span>
+                <span>Seus dados são <span class="payments-underline">protegidos</span> · <button type="button" class="payments-inline-legal-link" data-action="open-privacy-modal">Política de Privacidade (LGPD)</button></span>
               </div>
 
               ${

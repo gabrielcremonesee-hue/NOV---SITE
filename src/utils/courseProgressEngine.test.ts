@@ -72,7 +72,7 @@ test('evaluateCourseProgress dynamically updates percentages, locks, and certifi
   assert.equal(partial.modules[1].isLocked, true);
   assert.ok(partial.overallPct > 0 && partial.overallPct < 100);
 
-  // Full completion of module 1 unlocks module 2 and course certificate
+  // Full completion of module 1 unlocks module 2, but course certificate stays locked until ALL modules finish
   const mod1Done = evaluateCourseProgress(sampleCourse, {
     carbonara: {
       doneLessonSteps: [0, 1, 2, 3, 4, 5],
@@ -89,8 +89,32 @@ test('evaluateCourseProgress dynamically updates percentages, locks, and certifi
   assert.equal(mod1Done.modules[0].certificateUnlocked, true);
   assert.equal(mod1Done.modules[1].status, 'available');
   assert.equal(mod1Done.modules[1].isLocked, false);
-  assert.equal(mod1Done.courseCertificateUnlocked, true);
+  assert.equal(mod1Done.courseCertificateUnlocked, false);
   assert.equal(mod1Done.completedModulesCount, 1);
+
+  // Completing all modules unlocks courseCertificateUnlocked
+  const allDone = evaluateCourseProgress(sampleCourse, {
+    carbonara: {
+      doneLessonSteps: [0, 1, 2, 3, 4, 5],
+      lessonCompleted: true,
+      workAnsweredCount: 5,
+      workCompleted: true,
+      reviewCompleted: true,
+      examPassed: true,
+      latestExamScore: 88,
+    },
+    alfredo: {
+      doneLessonSteps: [0, 1, 2, 3, 4, 5],
+      lessonCompleted: true,
+      workAnsweredCount: 5,
+      workCompleted: true,
+      reviewCompleted: true,
+      examPassed: true,
+      latestExamScore: 92,
+    },
+  });
+  assert.equal(allDone.completedModulesCount, 2);
+  assert.equal(allDone.courseCertificateUnlocked, true);
 });
 
 test('evaluateCourseProgress generalizes to future/upcoming locked courses cleanly', () => {

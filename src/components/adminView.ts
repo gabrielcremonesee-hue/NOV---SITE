@@ -380,7 +380,7 @@ export function renderAdminDashboard(opts: AdminDashboardRenderOptions): string 
         <div class="fadmin-card-head">
           <div>
             <h2>Ações Rápidas de Controle</h2>
-            <p>Acesse diretamente as ferramentas operacionais desta prévia administrativa.</p>
+            <p>Acesse diretamente as ferramentas operacionais administrativas.</p>
           </div>
         </div>
         <div class="fadmin-quick-grid">
@@ -855,7 +855,7 @@ export function renderAdminDashboard(opts: AdminDashboardRenderOptions): string 
 
         <div class="fadmin-sidebar-foot">
           <div class="fadmin-operator-card">
-            <small>Administrador Oficial</small>
+            <small>Conta Administrativa</small>
             <strong>${esc(adminDisplayName)}</strong>
             <span>${esc(adminEmail)}</span>
           </div>

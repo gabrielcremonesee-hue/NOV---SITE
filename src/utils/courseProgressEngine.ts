@@ -126,7 +126,8 @@ export function evaluateCourseProgress(
     const examUnlocked = lessonCompleted && reviewCompleted;
     const examPassed = Boolean(rt.examPassed);
     const certificateUnlocked = Boolean(
-      rt.certificateUnlockedOverride || (lessonCompleted && reviewCompleted && examPassed)
+      rt.certificateUnlockedOverride ||
+        (lessonCompleted && workCompleted && reviewCompleted && examPassed)
     );
 
     let isLocked = courseLocked;
@@ -218,7 +219,7 @@ export function evaluateCourseProgress(
   const lockedModulesCount = evaluatedModules.filter((m) => m.status === 'locked').length;
 
   const courseCertificateUnlocked =
-    evaluatedModules.length > 0 && evaluatedModules.some((m) => m.certificateUnlocked);
+    evaluatedModules.length > 0 && evaluatedModules.every((m) => m.certificateUnlocked);
 
   const activeModule =
     (preferredActiveModuleId &&
