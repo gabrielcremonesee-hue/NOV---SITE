@@ -224,21 +224,18 @@ test('GET /api/admin/asaas-audit enforces authentication (401), allows fervecrga
     const unauthRes = await fetch(`${baseUrl}/api/admin/asaas-audit`);
     assert.equal(unauthRes.status, 401);
 
-    const studentToken = singleSessionManager.claimSession('student-1').token;
     const studentRes = await fetch(`${baseUrl}/api/admin/asaas-audit`, {
-      headers: { 'x-test-role': 'student', 'x-fervec-session-id': studentToken },
+      headers: { 'x-test-role': 'student', 'x-fervec-session-id': 'sess-student-123456' },
     });
     assert.equal(studentRes.status, 403);
 
-    const revokedToken = singleSessionManager.claimSession('old-admin-1').token;
     const revokedRes = await fetch(`${baseUrl}/api/admin/asaas-audit`, {
-      headers: { 'x-test-role': 'revoked_admin', 'x-fervec-session-id': revokedToken },
+      headers: { 'x-test-role': 'revoked_admin', 'x-fervec-session-id': 'sess-revoked-123456' },
     });
     assert.equal(revokedRes.status, 403);
 
-    const adminToken = singleSessionManager.claimSession('admin-1').token;
     const adminRes = await fetch(`${baseUrl}/api/admin/asaas-audit`, {
-      headers: { 'x-test-role': 'admin', 'x-fervec-session-id': adminToken },
+      headers: { 'x-test-role': 'admin', 'x-fervec-session-id': 'sess-admin-123456' },
     });
     assert.equal(adminRes.status, 200);
     const body = (await adminRes.json()) as { ok: boolean; connectionStatus: string };

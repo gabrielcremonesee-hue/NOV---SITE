@@ -1,5 +1,3 @@
-import { SUPPLIER_IDENTITY } from '../config/legalConfig.ts';
-
 export interface CoursePriceResolution {
   courseSlug: string;
   priceCents: number;
@@ -14,28 +12,6 @@ export interface CoursePriceConfirmationStatus {
   envVarName: 'FERVEC_PRICE_CONFIRMED';
   note: string | null;
 }
-
-export interface ProductionLaunchLockStatus {
-  locked: boolean;
-  commercialApproved: boolean;
-  legalPendingCleared: boolean;
-  priceConfirmed: boolean;
-  addressPending: boolean;
-  blockers: Array<{
-    code:
-      | 'PRICE_CONFIRMATION_REQUIRED'
-      | 'COMMERCIAL_APPROVAL_REQUIRED'
-      | 'LEGAL_PENDING_CLEARANCE_REQUIRED'
-      | 'SUPPLIER_ADDRESS_PENDING';
-    envVar?: string;
-    message: string;
-  }>;
-  reasons: string[];
-}
-
-export const OFFICIAL_CONFIRMED_PRICES_CENTS: Readonly<Record<string, number>> = {
-  'massas-italianas': 1290,
-};
 
 const DEFAULT_COURSE_PRICES_CENTS: Record<string, number> = {
   'massas-italianas': 1290,
@@ -55,59 +31,6 @@ export function isCoursePriceConfirmedForProduction(
     note: confirmed
       ? null
       : 'Divergência histórica R$ 12,00 vs R$ 12,90: aguarda FERVEC_PRICE_CONFIRMED=true após confirmação do proprietário.',
-  };
-}
-
-export function evaluateProductionLaunchLock(
-  env: Record<string, string | undefined> = typeof process !== 'undefined' ? process.env : {},
-  options?: { addressPending?: boolean }
-): ProductionLaunchLockStatus {
-  const priceConfirmed = isCoursePriceConfirmedForProduction(env).confirmed;
-  const commercialApproved =
-    String(env.FERVEC_COMMERCIAL_LAUNCH_APPROVED ?? 'false').trim().toLowerCase() === 'true' ||
-    String(env.FERVEC_COMMERCIAL_LAUNCH_APPROVED ?? '').trim() === '1';
-  const legalPendingCleared =
-    String(env.FERVEC_LEGAL_PENDING_CLEARED ?? 'false').trim().toLowerCase() === 'true' ||
-    String(env.FERVEC_LEGAL_PENDING_CLEARED ?? '').trim() === '1';
-  const addressPending = options?.addressPending ?? SUPPLIER_IDENTITY.addressPending;
-
-  const blockers: ProductionLaunchLockStatus['blockers'] = [];
-  if (!priceConfirmed) {
-    blockers.push({
-      code: 'PRICE_CONFIRMATION_REQUIRED',
-      envVar: 'FERVEC_PRICE_CONFIRMED',
-      message: 'FERVEC_PRICE_CONFIRMED não está definido como true.',
-    });
-  }
-  if (!commercialApproved) {
-    blockers.push({
-      code: 'COMMERCIAL_APPROVAL_REQUIRED',
-      envVar: 'FERVEC_COMMERCIAL_LAUNCH_APPROVED',
-      message: 'Abertura comercial em produção bloqueada (FERVEC_COMMERCIAL_LAUNCH_APPROVED=false).',
-    });
-  }
-  if (!legalPendingCleared) {
-    blockers.push({
-      code: 'LEGAL_PENDING_CLEARANCE_REQUIRED',
-      envVar: 'FERVEC_LEGAL_PENDING_CLEARED',
-      message: 'Pendências legais obrigatórias não liberadas (FERVEC_LEGAL_PENDING_CLEARED=false).',
-    });
-  }
-  if (addressPending) {
-    blockers.push({
-      code: 'SUPPLIER_ADDRESS_PENDING',
-      message: SUPPLIER_IDENTITY.addressDisplay,
-    });
-  }
-
-  return {
-    locked: blockers.length > 0,
-    commercialApproved,
-    legalPendingCleared,
-    priceConfirmed,
-    addressPending,
-    blockers,
-    reasons: blockers.map((b) => b.message),
   };
 }
 

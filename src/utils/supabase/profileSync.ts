@@ -352,7 +352,6 @@ export async function registerOrUpdateSupabaseProfile(
             emailConfirmed: Boolean(signInAttempt.data.user.email_confirmed_at),
           };
           await tryUpsertProfilesTable(signInAttempt.data.user.id, finalProfile);
-          await claimActiveServerSession({ forceNew: true, userId: signInAttempt.data.user.id }).catch(() => false);
           saveProfile(finalProfile);
           return {
             ok: true,
@@ -417,7 +416,7 @@ export async function registerOrUpdateSupabaseProfile(
       };
       if (hasSession) {
         await tryUpsertProfilesTable(user.id, finalProfile);
-        await claimActiveServerSession({ forceNew: true, userId: user.id }).catch(() => false);
+        await claimActiveServerSession().catch(() => false);
       }
       saveProfile(finalProfile);
       return {
@@ -494,7 +493,7 @@ export async function signInSupabaseAccount(
       await tryUpsertProfilesTable(data.user.id, mapped);
     }
 
-    await claimActiveServerSession({ forceNew: true, userId: data.user.id }).catch(() => false);
+    await claimActiveServerSession().catch(() => false);
     saveProfile(mapped);
     return { ok: true, profile: mapped };
   } catch {
@@ -576,7 +575,7 @@ export async function verifySupabaseSignupCode(
     if (!dbRow) {
       await tryUpsertProfilesTable(data.user.id, mapped);
     }
-    await claimActiveServerSession({ forceNew: true, userId: data.user.id }).catch(() => false);
+    await claimActiveServerSession().catch(() => false);
     saveProfile(mapped);
     return { ok: true, profile: mapped };
   } catch {

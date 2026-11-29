@@ -52,14 +52,6 @@ export interface CustomerProfileHint {
   phone?: string;
 }
 
-export interface WithdrawalRecordSummary {
-  protocolCode: string | null;
-  status: string;
-  requestedAt: string | null;
-  processedAt: string | null;
-  refundProviderStatus: string | null;
-}
-
 export interface CoursePaymentSummary {
   environment?: string;
   courseSlug: string;
@@ -74,11 +66,6 @@ export interface CoursePaymentSummary {
   latestOrderId: string | null;
   latestOrderStatus: string | null;
   latestPayment: AsaasChargeResponsePayment | null;
-  latestWithdrawal?: WithdrawalRecordSummary | null;
-  launchLock?: {
-    locked: boolean;
-    blockers: string[];
-  } | null;
   customerProfile?: CustomerProfileHint | null;
 }
 
@@ -106,9 +93,6 @@ export interface RequestAsaasChargeInput {
   billingType?: CheckoutBillingType;
   customer?: CheckoutCustomerPayload;
   externalReference?: string;
-  couponCode?: string;
-  idempotencyKey?: string;
-  cardHolderName?: string;
 }
 
 export interface RequestAsaasChargeOutcome {
@@ -117,11 +101,9 @@ export interface RequestAsaasChargeOutcome {
   reason?: 'already_processing' | 'unconfigured' | 'unauthenticated' | 'api_error' | 'network_error';
   errorCode?: string;
   error?: string;
-  payment?: AsaasChargeResponsePayment | null;
+  payment?: AsaasChargeResponsePayment;
   orderId?: string | null;
   capabilities?: AsaasCapabilities;
-  freeEnrollmentByCoupon?: boolean;
-  idempotentReuse?: boolean;
 }
 
 export interface CheckoutDeps {
@@ -177,8 +159,6 @@ export function createDefaultCoursePaymentSummary(
     latestOrderId: null,
     latestOrderStatus: null,
     latestPayment: null,
-    latestWithdrawal: null,
-    launchLock: null,
     customerProfile: null,
   };
 }
@@ -374,8 +354,6 @@ export async function fetchCoursePaymentSummary(
       latestOrderId: data?.latestOrderId ?? null,
       latestOrderStatus: data?.latestOrderStatus ?? null,
       latestPayment: data?.latestPayment ?? null,
-      latestWithdrawal: data?.latestWithdrawal ?? null,
-      launchLock: data?.launchLock ?? null,
       customerProfile: data?.customerProfile ?? null,
     };
   } catch {
@@ -392,7 +370,6 @@ export async function fetchOrderPaymentStatus(
   orderStatus?: string;
   isEnrolled?: boolean;
   payment?: AsaasChargeResponsePayment | null;
-  withdrawal?: WithdrawalRecordSummary | null;
   error?: string;
 }> {
   if (!orderId) {
@@ -419,7 +396,6 @@ export async function fetchOrderPaymentStatus(
       orderStatus?: string;
       isEnrolled?: boolean;
       payment?: AsaasChargeResponsePayment | null;
-      withdrawal?: WithdrawalRecordSummary | null;
       error?: string;
     };
     if (!res.ok || !data?.ok) {
@@ -430,7 +406,6 @@ export async function fetchOrderPaymentStatus(
       orderStatus: data.orderStatus,
       isEnrolled: Boolean(data.isEnrolled),
       payment: data.payment ?? null,
-      withdrawal: data.withdrawal ?? null,
       uiStatus: mapAsaasStatusToUiStatus(data.payment?.status, data.orderStatus, data.isEnrolled),
     };
   } catch (err: unknown) {
@@ -501,9 +476,6 @@ export async function requestAsaasChargeCheckout(
         ...(typeof input.value === 'number' && Number.isFinite(input.value) ? { value: input.value } : {}),
         description: `FerveC Gastronomia — ${input.courseTitle}`,
         ...(input.externalReference ? { externalReference: input.externalReference } : {}),
-        ...(input.couponCode ? { couponCode: input.couponCode } : {}),
-        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-        ...(input.cardHolderName ? { cardHolderName: input.cardHolderName } : {}),
         ...(input.customer ? { customer: input.customer } : {}),
       }),
     });
@@ -516,12 +488,10 @@ export async function requestAsaasChargeCheckout(
       errors?: Array<{ field?: string; message?: string }>;
       orderId?: string | null;
       capabilities?: AsaasCapabilities;
-      payment?: AsaasChargeResponsePayment | null;
-      freeEnrollmentByCoupon?: boolean;
-      idempotentReuse?: boolean;
+      payment?: AsaasChargeResponsePayment;
     };
 
-    if (!response.ok || !data?.ok || (!data?.payment && !data?.freeEnrollmentByCoupon)) {
+    if (!response.ok || !data?.ok || !data?.payment) {
       const detail =
         data?.errors?.[0]?.message ||
         data?.error ||
@@ -539,17 +509,15 @@ export async function requestAsaasChargeCheckout(
     checkoutState = {
       ...checkoutState,
       lastError: null,
-      lastPayment: data.payment ?? null,
+      lastPayment: data.payment,
     };
 
     return {
       ok: true,
       environment: data.environment,
-      payment: data.payment ?? null,
-      orderId: data.orderId ?? data.payment?.orderId ?? null,
+      payment: data.payment,
+      orderId: data.orderId ?? data.payment.orderId ?? null,
       capabilities: data.capabilities,
-      freeEnrollmentByCoupon: Boolean(data.freeEnrollmentByCoupon),
-      idempotentReuse: Boolean(data.idempotentReuse),
     };
   } catch (err: unknown) {
     const msg =

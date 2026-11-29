@@ -81,9 +81,7 @@ function readAsaasApiKey(environment: 'sandbox' | 'production'): string | null {
 
 function getServiceSupabaseClient(): SupabaseClient | null {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim();
-  const serviceKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_SECRET_KEY')?.trim();
+  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
   if (!supabaseUrl || !serviceKey) return null;
 
   return createClient(supabaseUrl, serviceKey, {
@@ -93,9 +91,7 @@ function getServiceSupabaseClient(): SupabaseClient | null {
 
 async function resolveAuthenticatedUser(req: Request): Promise<{ id: string; email?: string } | null> {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim();
-  const supabaseAnonKey =
-    Deno.env.get('SUPABASE_PUBLISHABLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_ANON_KEY')?.trim();
+  const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim();
   const authHeader = req.headers.get('Authorization');
 
   if (!supabaseUrl || !supabaseAnonKey || !authHeader) {
@@ -135,7 +131,7 @@ async function resolveCourseAuthoritativePrice(
 
     if (row) {
       const dbPrice =
-        typeof row.price_cents === 'number' && Number.isFinite(row.price_cents) && row.price_cents >= 100
+        typeof row.price_cents === 'number' && Number.isFinite(row.price_cents) && row.price_cents >= 500
           ? Math.round(row.price_cents)
           : null;
       const fallbackRef = REFERENCE_COURSE_PRICES_CENTS[courseSlug];
@@ -277,14 +273,14 @@ Deno.serve(async (req: Request) => {
 
     const course = await resolveCourseAuthoritativePrice(serviceSupabase, courseSlug);
     if (!course) {
-      return jsonResponse({ ok: false, error: 'Curso não encontrado no catálogo.' }, 404, corsHeaders);
+      return jsonResponse({ ok: false, error: 'Curso não encontrado no catálogo.' }, 404);
     }
 
     let orderSummary: Record<string, unknown> | null = null;
     if (orderId && serviceSupabase) {
       const user = await resolveAuthenticatedUser(req);
       if (!user) {
-        return jsonResponse({ ok: false, error: 'Autenticação necessária para consultar o pedido.' }, 401, corsHeaders);
+        return jsonResponse({ ok: false, error: 'Autenticação necessária para consultar o pedido.' }, 401);
       }
 
       const { data: orderRow } = await serviceSupabase
@@ -348,23 +344,6 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  if (
-    environment === 'production' &&
-    (Deno.env.get('FERVEC_COMMERCIAL_LAUNCH_APPROVED')?.trim().toLowerCase() !== 'true' ||
-      Deno.env.get('FERVEC_LEGAL_PENDING_CLEARED')?.trim().toLowerCase() !== 'true')
-  ) {
-    return jsonResponse(
-      {
-        ok: false,
-        code: 'COMMERCIAL_LAUNCH_LOCKED',
-        error:
-          'Vendas em produção bloqueadas até aprovação comercial e regularização das pendências legais (FERVEC_COMMERCIAL_LAUNCH_APPROVED=true e FERVEC_LEGAL_PENDING_CLEARED=true). Utilize ambiente Sandbox para testes.',
-      },
-      403,
-      corsHeaders
-    );
-  }
-
   const apiKey = readAsaasApiKey(environment);
   if (!apiKey) {
     return jsonResponse(
@@ -393,8 +372,7 @@ Deno.serve(async (req: Request) => {
   } catch {
     return jsonResponse(
       { ok: false, error: 'Corpo da requisição inválido. Envie um JSON válido.' },
-      400,
-      corsHeaders
+      400
     );
   }
 
@@ -406,8 +384,7 @@ Deno.serve(async (req: Request) => {
         error: 'Dados inválidos para criação da cobrança.',
         errors: validation.errors,
       },
-      400,
-      corsHeaders
+      400
     );
   }
 
@@ -421,8 +398,7 @@ Deno.serve(async (req: Request) => {
         error:
           'Pagamento no cartão de crédito não está habilitado nesta conta Asaas Sandbox. Escolha Pix ou Boleto bancário.',
       },
-      400,
-      corsHeaders
+      400
     );
   }
   if (payload.billingType === 'DEBIT_CARD' && !capabilities.debitCard) {
@@ -432,8 +408,7 @@ Deno.serve(async (req: Request) => {
         error:
           'Pagamento no cartão de débito não está habilitado nesta conta Asaas Sandbox. Escolha Pix ou Boleto bancário.',
       },
-      400,
-      corsHeaders
+      400
     );
   }
 

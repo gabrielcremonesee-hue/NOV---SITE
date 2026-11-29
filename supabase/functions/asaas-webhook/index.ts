@@ -4,7 +4,6 @@ import {
   OrderRecord,
   processAsaasWebhook,
   sanitizeWebhookHeaders,
-  verifyWebhookToken,
   WebhookRepository,
 } from './logic.ts';
 
@@ -42,13 +41,11 @@ function readWebhookSecurityToken(environment: 'sandbox' | 'production'): string
 
 function createSupabaseAdminClient(): SupabaseClient {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim();
-  const serviceRoleKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_SECRET_KEY')?.trim();
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
 
   if (!supabaseUrl || !serviceRoleKey) {
     throw new Error(
-      'Variáveis SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY/SUPABASE_SECRET_KEY não configuradas no ambiente da Edge Function.'
+      'Variáveis SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY não configuradas no ambiente da Edge Function.'
     );
   }
 
@@ -252,47 +249,15 @@ function createSupabaseWebhookRepo(
         return;
       }
 
-      // Reembolso/estorno/chargeback revoga matrícula apenas se não houver outro pedido pago ativo para o mesmo curso
+      // Reembolso/estorno/chargeback revoga a matrícula inclusive se já estiver completed (preserva histórico)
       if (revokeAccess && existing?.id) {
-        const { data: otherPaidOrders } = await supabase
-          .from('orders')
-          .select('id')
-          .eq('user_id', userId)
-          .eq('course_id', courseId)
-          .eq('status', 'paid')
-          .limit(1);
-
-        if (!otherPaidOrders || otherPaidOrders.length === 0) {
-          await supabase
-            .from('student_enrollments')
-            .update({
-              status: 'canceled',
-              updated_at: updatedAt,
-            })
-            .eq('id', existing.id);
-        }
-      }
-    },
-
-    async syncWithdrawalStatus({
-      orderId,
-      refundState,
-      asaasPaymentId,
-      providerStatus,
-      updatedAt,
-    }) {
-      const { error } = await supabase
-        .from('withdrawal_requests')
-        .update({
-          status: refundState,
-          refund_provider_id: asaasPaymentId,
-          refund_provider_status: providerStatus,
-          ...(refundState === 'refunded' ? { processed_at: updatedAt } : {}),
-        })
-        .eq('order_id', orderId);
-
-      if (error) {
-        console.warn('Aviso ao sincronizar status de withdrawal_requests:', error.message);
+        await supabase
+          .from('student_enrollments')
+          .update({
+            status: 'canceled',
+            updated_at: updatedAt,
+          })
+          .eq('id', existing.id);
       }
     },
 
@@ -352,10 +317,7 @@ Deno.serve(async (req: Request) => {
 
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() || '';
-    const serviceRoleKey =
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-      Deno.env.get('SUPABASE_SECRET_KEY')?.trim() ||
-      '';
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() || '';
     const environment = resolveEnvironment();
     const supabase = createSupabaseAdminClient();
     const repo = createSupabaseWebhookRepo(supabase, { supabaseUrl, serviceRoleKey });
@@ -370,7 +332,7 @@ Deno.serve(async (req: Request) => {
         eventType: null,
         asaasPaymentId: null,
         externalReference: null,
-        tokenValid: verifyWebhookToken(providedToken, expectedToken),
+        tokenValid: Boolean(expectedToken && providedToken && expectedToken.trim() === providedToken.trim()),
         requestHeaders: sanitizeWebhookHeaders(req.headers),
         payload: { invalidJsonBody: rawText.slice(0, 4000) },
         receivedAt: nowIso,

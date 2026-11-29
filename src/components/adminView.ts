@@ -245,7 +245,6 @@ export function renderAdminDashboard(opts: AdminDashboardRenderOptions): string 
   const totalDiscountCents = demoOrders.reduce((acc, o) => acc + (o.discountCents || 0), 0);
   const fg = serverTelemetry?.financialGuard;
   const priceConf = serverTelemetry?.priceConfirmation;
-  const launchLock = serverTelemetry?.launchLock;
 
   const governanceCardHtml = `
     <section class="fadmin-card">
@@ -275,31 +274,14 @@ export function renderAdminDashboard(opts: AdminDashboardRenderOptions): string 
         </article>
         <article class="fadmin-integ-card">
           <div class="fadmin-course-head">
-            <strong>Preço Oficial (R$ 12,90) &amp; Trava de Produção</strong>
-            <span class="fadmin-status-badge ${launchLock && !launchLock.locked ? 'is-active' : priceConf?.confirmed ? 'is-active' : 'is-amber'}">${
-              launchLock?.locked
-                ? 'Produção bloqueada'
-                : priceConf?.confirmed
-                  ? 'Preço R$ 12,90 confirmado'
-                  : 'Aguarda confirmação'
+            <strong>Integridade de Preço &amp; Pendências Comerciais</strong>
+            <span class="fadmin-status-badge ${priceConf?.confirmed ? 'is-active' : 'is-amber'}">${
+              priceConf?.confirmed ? 'Preço confirmado' : 'Aguarda confirmação'
             }</span>
           </div>
           <p>${esc(
-            (() => {
-              const blockerMessages =
-                Array.isArray(launchLock?.reasons) && launchLock.reasons.length > 0
-                  ? launchLock.reasons
-                  : (launchLock?.blockers || [])
-                      .map((b) => (typeof b === 'string' ? b : b?.message || ''))
-                      .filter(Boolean);
-              if (blockerMessages.length > 0) {
-                return `Valor oficial Massas Italianas: R$ 12,90. Bloqueios para venda real: ${blockerMessages.join('; ')}`;
-              }
-              return (
-                priceConf?.note ||
-                'Valor oficial Massas Italianas: R$ 12,90. Trava de produção exige FERVEC_PRICE_CONFIRMED=true, FERVEC_COMMERCIAL_LAUNCH_APPROVED=true, FERVEC_LEGAL_PENDING_CLEARED=true e endereço físico comercial confirmado.'
-              );
-            })()
+            priceConf?.note ||
+              'Divergência histórica R$ 12,00 vs R$ 12,90: aguardando FERVEC_PRICE_CONFIRMED=true e confirmação oficial de endereço físico e prazo de acesso.'
           )}${
             typeof serverTelemetry?.singleSessionActiveCount === 'number'
               ? ` · Sessões únicas ativas: ${serverTelemetry.singleSessionActiveCount}`
@@ -873,7 +855,7 @@ export function renderAdminDashboard(opts: AdminDashboardRenderOptions): string 
 
         <div class="fadmin-sidebar-foot">
           <div class="fadmin-operator-card">
-            <small>Operador (Prévia Fase 1)</small>
+            <small>Administrador Oficial</small>
             <strong>${esc(adminDisplayName)}</strong>
             <span>${esc(adminEmail)}</span>
           </div>

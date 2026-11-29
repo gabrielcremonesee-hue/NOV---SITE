@@ -31,18 +31,12 @@ export interface AsaasWebhookPayment {
   bankSlipUrl?: string | null;
 }
 
-export type WithdrawalRefundState =
-  | 'approved_refund_pending'
-  | 'refunded'
-  | 'refund_failed';
-
 export interface ParsedAsaasWebhook {
   eventId: string;
   event: string;
   dateCreated?: string;
   payment: AsaasWebhookPayment;
   orderStatus: InternalOrderStatus;
-  refundState?: WithdrawalRefundState;
   shouldGrantAccess: boolean;
   shouldRevokeAccess: boolean;
 }
@@ -114,7 +108,6 @@ export function mapAsaasEventToOrderStatus(
   paymentStatus?: string
 ): {
   orderStatus: InternalOrderStatus;
-  refundState?: WithdrawalRefundState;
   shouldGrantAccess: boolean;
   shouldRevokeAccess: boolean;
 } {
@@ -136,32 +129,14 @@ export function mapAsaasEventToOrderStatus(
   if (
     evt === 'PAYMENT_REFUNDED' ||
     evt === 'PAYMENT_PARTIALLY_REFUNDED' ||
+    evt === 'PAYMENT_REFUND_IN_PROGRESS' ||
     evt === 'PAYMENT_CHARGEBACK_REQUESTED' ||
     evt === 'PAYMENT_CHARGEBACK_DISPUTE'
   ) {
     return {
       orderStatus: 'refunded',
-      refundState: 'refunded',
       shouldGrantAccess: false,
       shouldRevokeAccess: true,
-    };
-  }
-
-  if (evt === 'PAYMENT_REFUND_IN_PROGRESS') {
-    return {
-      orderStatus: 'refund_requested',
-      refundState: 'approved_refund_pending',
-      shouldGrantAccess: false,
-      shouldRevokeAccess: true,
-    };
-  }
-
-  if (evt === 'PAYMENT_REFUND_DENIED') {
-    return {
-      orderStatus: 'refund_requested',
-      refundState: 'refund_failed',
-      shouldGrantAccess: false,
-      shouldRevokeAccess: false,
     };
   }
 
@@ -195,16 +170,6 @@ export function mapAsaasEventToOrderStatus(
   if (payStatus === 'REFUNDED' || payStatus === 'CHARGEBACK_REQUESTED') {
     return {
       orderStatus: 'refunded',
-      refundState: 'refunded',
-      shouldGrantAccess: false,
-      shouldRevokeAccess: true,
-    };
-  }
-
-  if (payStatus === 'REFUND_IN_PROGRESS' || payStatus === 'REFUND_REQUESTED') {
-    return {
-      orderStatus: 'refund_requested',
-      refundState: 'approved_refund_pending',
       shouldGrantAccess: false,
       shouldRevokeAccess: true,
     };
@@ -333,7 +298,6 @@ export function parseAsaasWebhookPayload(
         bankSlipUrl: typeof p.bankSlipUrl === 'string' ? p.bankSlipUrl.trim() : null,
       },
       orderStatus: mapping.orderStatus,
-      ...(mapping.refundState ? { refundState: mapping.refundState } : {}),
       shouldGrantAccess: mapping.shouldGrantAccess,
       shouldRevokeAccess: mapping.shouldRevokeAccess,
     },
@@ -437,14 +401,6 @@ export interface WebhookRepository {
     courseId: string;
     grantAccess: boolean;
     revokeAccess: boolean;
-    updatedAt: string;
-  }): Promise<void>;
-  syncWithdrawalStatus?(params: {
-    orderId: string;
-    userId: string;
-    refundState: WithdrawalRefundState;
-    asaasPaymentId: string;
-    providerStatus: string;
     updatedAt: string;
   }): Promise<void>;
   notifyPaymentConfirmed?(params: {
@@ -655,17 +611,6 @@ export async function processAsaasWebhook(params: {
       payment: webhook.payment,
       updatedAt: nowIso,
     });
-
-    if (webhook.refundState && !lockedTerminalOrder && params.repo.syncWithdrawalStatus) {
-      await params.repo.syncWithdrawalStatus({
-        orderId: order.id,
-        userId: order.user_id,
-        refundState: webhook.refundState,
-        asaasPaymentId: webhook.payment.id,
-        providerStatus: webhook.payment.status || webhook.event,
-        updatedAt: nowIso,
-      });
-    }
 
     if (effectiveGrantAccess || webhook.shouldRevokeAccess) {
       await params.repo.syncEnrollmentAccess({

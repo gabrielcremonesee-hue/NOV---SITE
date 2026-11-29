@@ -234,7 +234,7 @@ test('renderPaymentsPage renders 90% and 100% applied coupon totals and free acq
   assert.match(html100, /Confirmar aquisição gratuita \(cupom 100%\)/);
 });
 
-test('renderPaymentsPage includes Decreto 7.962/2013 pre-contractual summary, supplier CPF, printable button, and checkbox', () => {
+test('renderPaymentsPage omits Art. 49 CDC and pre-contract bullets from checkout while keeping Terms v1.1, printable summary button, and checkbox', () => {
   const summary = createDefaultCoursePaymentSummary('massas-italianas');
   const htmlUnchecked = renderPaymentsPage({
     summary,
@@ -253,9 +253,10 @@ test('renderPaymentsPage includes Decreto 7.962/2013 pre-contractual summary, su
     preContractAccepted: false,
   });
 
-  assert.match(htmlUnchecked, /Resumo Pré-Contratual/);
-  assert.match(htmlUnchecked, /Gabriel Cremonese/);
-  assert.match(htmlUnchecked, /102\.722\.209-90/);
+  assert.doesNotMatch(htmlUnchecked, /Arrependimento \(Art\. 49 CDC\)/);
+  assert.doesNotMatch(htmlUnchecked, /payments-precontract-list/);
+  assert.match(htmlUnchecked, /Termos v1\.1/);
+  assert.match(htmlUnchecked, /data-action="open-terms-modal"/);
   assert.match(htmlUnchecked, /data-action="download-contract-summary"/);
   assert.match(htmlUnchecked, /Baixar resumo \(\.txt\)/);
   assert.match(htmlUnchecked, /id="payments-precontract-checkbox"/);
@@ -278,4 +279,19 @@ test('renderPaymentsPage includes Decreto 7.962/2013 pre-contractual summary, su
     preContractAccepted: true,
   });
   assert.match(htmlChecked, /id="payments-precontract-checkbox"[^>]*\bchecked\b/);
+});
+
+test('Terms HTML document includes consolidated supplier, duration, Art. 49 CDC, and license section at the end of main', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const termsPath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/fervec_x5f_gastronomia_x5f_documento_x5f_unico__1___1__f38fd1c7.html'
+  );
+  const termsHtml = fs.readFileSync(termsPath, 'utf8');
+  assert.match(termsHtml, /id="resumo-contratual-fornecedor"/);
+  assert.match(termsHtml, /Gabriel Cremonese/);
+  assert.match(termsHtml, /102\.722\.209-90/);
+  assert.match(termsHtml, /Arrependimento \(Art\. 49 CDC\)/);
+  assert.match(termsHtml, /1 sessão ativa simultânea \(público 18\+\)/);
 });

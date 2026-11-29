@@ -26,11 +26,7 @@ import {
   resolveDeveloperCertificateAdmin,
 } from './developerAuth.ts';
 import { runAsaasConnectionAudit } from './asaasAudit.ts';
-import {
-  evaluateProductionLaunchLock,
-  getAuthoritativeCoursePriceCents,
-  isCoursePriceConfirmedForProduction,
-} from './coursePricing.ts';
+import { getAuthoritativeCoursePriceCents, isCoursePriceConfirmedForProduction } from './coursePricing.ts';
 import { financialGuard } from './financialGuard.ts';
 import { singleSessionManager } from './singleSession.ts';
 import { SUPPLIER_IDENTITY, getLegalDocumentVersions, maskCpfForLogs } from '../config/legalConfig.ts';
@@ -39,18 +35,6 @@ import { calculateAge } from '../utils/profile.ts';
 const DEFAULT_COURSE_SLUG = 'massas-italianas';
 const CERTIFICATES_STORAGE_BUCKET = 'certificates';
 const inFlightCertificateIssues = new Map<string, Promise<{ certificate: CertificateRow | null; alreadyIssued: boolean; error?: string }>>();
-const inFlightWithdrawals = new Set<string>();
-
-function getServiceSupabaseClient(): SupabaseClient | null {
-  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const serviceKey = String(
-    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
-  ).trim();
-  if (!url || !serviceKey) return null;
-  return createSupabaseJsClient(url, serviceKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-}
 
 const MODULE_LIMITS: Record<string, { steps: number; mise: number }> = {
   carbonara: { steps: 6, mise: 7 },
@@ -495,62 +479,52 @@ async function checkOrProvisionCommercialEnrollment(
   return (inserted as EnrollmentRow) || null;
 }
 
-export async function enforceClaimedSession(
+const DUMMY_SESSION_IDS = new Set(['server-session', 'browser-session', 'guest', 'undefined', 'null']);
+
+async function enforceClaimedSession(
   req: Request,
   res: Response,
   supabase: SupabaseClient,
   userId: string
 ): Promise<boolean> {
   const rawSid = req.headers['x-fervec-session-id'];
-  const presentedToken = typeof rawSid === 'string' ? rawSid.trim() : '';
+  const sessionId = typeof rawSid === 'string' ? rawSid.trim() : '';
+  if (!sessionId || sessionId.length < 8 || DUMMY_SESSION_IDS.has(sessionId.toLowerCase())) {
+    res.status(401).json({
+      ok: false,
+      code: 'SESSION_REQUIRED',
+      error: 'Identificador de sessão ativa obrigatório. Faça login novamente para continuar.',
+    });
+    return false;
+  }
 
-  let dbSessionId: string | null = null;
-  let dbExpiresAt: string | null = null;
-  let dbUnavailable = false;
+  // Verifica primeiro a tabela user_active_sessions no banco para resistir a cold-start / múltiplas instâncias
   try {
     const { data, error } = await supabase
       .from('user_active_sessions')
-      .select('session_id, expires_at')
+      .select('session_id')
       .eq('user_id', userId)
       .maybeSingle();
-
-    if (error) {
-      if (error.code === '42P01' || error.code === 'PGRST205' || isMissingVersioningColumnError(error)) {
-        const legacyRes = await supabase
-          .from('user_active_sessions')
-          .select('session_id')
-          .eq('user_id', userId)
-          .maybeSingle();
-        if (!legacyRes.error && legacyRes.data && typeof legacyRes.data.session_id === 'string') {
-          dbSessionId = legacyRes.data.session_id;
-        } else {
-          dbUnavailable = true;
-        }
-      } else {
-        dbUnavailable = true;
-      }
-    } else if (data && typeof data.session_id === 'string') {
-      dbSessionId = data.session_id;
-      dbExpiresAt = typeof data.expires_at === 'string' ? data.expires_at : null;
+    if (!error && data && typeof data.session_id === 'string' && data.session_id !== sessionId) {
+      singleSessionManager.claimSession(userId, data.session_id);
+      res.status(409).json({
+        ok: false,
+        code: 'SESSION_REPLACED_OTHER_DEVICE',
+        error: 'Sua sessão foi encerrada porque a conta entrou em outro dispositivo ou navegador.',
+      });
+      return false;
     }
   } catch {
-    dbUnavailable = true;
+    // Tabela opcional em bancos antigos/mocks sem user_active_sessions
   }
 
-  const check = singleSessionManager.verifySession(userId, presentedToken, {
-    dbSessionId,
-    dbExpiresAt,
-    dbUnavailable,
-  });
-
-  if (!check.ok) {
-    const statusCode = check.code === 'SESSION_SUPERSEDED' ? 409 : 401;
-    const responseCode =
-      check.code === 'SESSION_SUPERSEDED' ? 'SESSION_REPLACED_OTHER_DEVICE' : check.code;
-    res.status(statusCode).json({
+  const memCheck = singleSessionManager.verifyOrBindSession(userId, sessionId);
+  if (!memCheck.ok) {
+    const isReq = memCheck.code === 'SESSION_REQUIRED';
+    res.status(isReq ? 401 : 409).json({
       ok: false,
-      code: responseCode,
-      error: check.message,
+      code: isReq ? 'SESSION_REQUIRED' : 'SESSION_REPLACED_OTHER_DEVICE',
+      error: memCheck.message,
     });
     return false;
   }
@@ -695,9 +669,8 @@ async function idempotentIssueCertificate(
       return { certificate: existing, alreadyIssued: true };
     }
 
-    const dbWriter = getServiceSupabaseClient() ?? supabase;
     const code = generateCertificateCode();
-    const { data: inserted, error } = await dbWriter
+    const { data: inserted, error } = await supabase
       .from('certificates')
       .insert({
         user_id: params.userId,
@@ -2104,13 +2077,6 @@ export function registerCourseApiRoutes(
     let latestOrderId: string | null = null;
     let latestOrderStatus: string | null = null;
     let latestPayment: Record<string, unknown> | null = null;
-    let latestWithdrawal: {
-      protocolCode: string | null;
-      status: string;
-      requestedAt: string | null;
-      processedAt: string | null;
-      refundProviderStatus: string | null;
-    } | null = null;
     let customerProfile: {
       hasAsaasCustomerId: boolean;
       fullName: string;
@@ -2191,36 +2157,14 @@ export function registerCourseApiRoutes(
         if (orderRow) {
           latestOrderId = String(orderRow.id);
           latestOrderStatus = String(orderRow.status || 'pending');
-          const [{ data: paymentRow }, withdrawalRes] = await Promise.all([
-            queryClient
-              .from('payments')
-              .select('asaas_payment_id, status, billing_type, value_cents, due_date, invoice_url, bank_slip_url')
-              .eq('order_id', orderRow.id)
-              .eq('user_id', auth.user.id)
-              .order('created_at', { ascending: false })
-              .limit(1)
-              .maybeSingle(),
-            queryClient
-              .from('withdrawal_requests')
-              .select('protocol_code, status, requested_at, processed_at, refund_provider_status')
-              .eq('order_id', orderRow.id)
-              .eq('user_id', auth.user.id)
-              .order('requested_at', { ascending: false })
-              .limit(1)
-              .maybeSingle(),
-          ]);
-
-          if (!withdrawalRes.error && withdrawalRes.data) {
-            const wRec = withdrawalRes.data as Record<string, unknown>;
-            latestWithdrawal = {
-              protocolCode: typeof wRec.protocol_code === 'string' ? wRec.protocol_code : null,
-              status: String(wRec.status || 'requested'),
-              requestedAt: typeof wRec.requested_at === 'string' ? wRec.requested_at : null,
-              processedAt: typeof wRec.processed_at === 'string' ? wRec.processed_at : null,
-              refundProviderStatus:
-                typeof wRec.refund_provider_status === 'string' ? wRec.refund_provider_status : null,
-            };
-          }
+          const { data: paymentRow } = await queryClient
+            .from('payments')
+            .select('asaas_payment_id, status, billing_type, value_cents, due_date, invoice_url, bank_slip_url')
+            .eq('order_id', orderRow.id)
+            .eq('user_id', auth.user.id)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
 
           if (paymentRow) {
             latestPayment = {
@@ -2250,7 +2194,6 @@ export function registerCourseApiRoutes(
         ? 'production'
         : 'sandbox';
     const priceConfirm = isCoursePriceConfirmedForProduction();
-    const launchLock = evaluateProductionLaunchLock();
     const legalVersions = getLegalDocumentVersions();
 
     res.setHeader('Cache-Control', 'no-store');
@@ -2265,7 +2208,6 @@ export function registerCourseApiRoutes(
       priceFormatted,
       priceSource,
       priceConfirmedForProduction: priceConfirm.confirmed,
-      launchLock,
       legalVersions,
       supplier: {
         commercialName: SUPPLIER_IDENTITY.commercialName,
@@ -2283,7 +2225,6 @@ export function registerCourseApiRoutes(
       latestOrderId,
       latestOrderStatus,
       latestPayment,
-      latestWithdrawal,
       customerProfile,
     });
   });
@@ -2316,7 +2257,7 @@ export function registerCourseApiRoutes(
       return;
     }
 
-    const [{ data: paymentRow }, { data: enrollmentRow }, withdrawalRes] = await Promise.all([
+    const [{ data: paymentRow }, { data: enrollmentRow }] = await Promise.all([
       supabase
         .from('payments')
         .select('asaas_payment_id, status, billing_type, value_cents, due_date, invoice_url, bank_slip_url')
@@ -2331,14 +2272,6 @@ export function registerCourseApiRoutes(
         .eq('user_id', user.id)
         .eq('course_id', orderRow.course_id)
         .maybeSingle(),
-      supabase
-        .from('withdrawal_requests')
-        .select('protocol_code, status, requested_at, processed_at, refund_provider_status')
-        .eq('order_id', orderRow.id)
-        .eq('user_id', user.id)
-        .order('requested_at', { ascending: false })
-        .limit(1)
-        .maybeSingle(),
     ]);
 
     const paidViaOrder = orderRow.status === 'paid';
@@ -2349,26 +2282,12 @@ export function registerCourseApiRoutes(
       enrStatus === 'completed' ||
       (paidViaOrder && enrStatus === 'in_progress');
 
-    const wRec = !withdrawalRes.error && withdrawalRes.data
-      ? (withdrawalRes.data as Record<string, unknown>)
-      : null;
-
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       orderId: orderRow.id,
       orderStatus: orderRow.status,
       isEnrolled,
-      withdrawal: wRec
-        ? {
-            protocolCode: typeof wRec.protocol_code === 'string' ? wRec.protocol_code : null,
-            status: String(wRec.status || 'requested'),
-            requestedAt: typeof wRec.requested_at === 'string' ? wRec.requested_at : null,
-            processedAt: typeof wRec.processed_at === 'string' ? wRec.processed_at : null,
-            refundProviderStatus:
-              typeof wRec.refund_provider_status === 'string' ? wRec.refund_provider_status : null,
-          }
-        : null,
       payment: paymentRow
         ? {
             id: paymentRow.asaas_payment_id,
@@ -2420,7 +2339,7 @@ export function registerCourseApiRoutes(
     res.json(report);
   });
 
-  // Single-session claim & logout (signed server tokens fv1.*)
+  // Single-session claim & logout
   app.post('/api/session/claim', async (req: Request, res: Response) => {
     const auth = await resolveAuth(req, res);
     if (!auth) {
@@ -2428,81 +2347,24 @@ export function registerCourseApiRoutes(
       return;
     }
     const { supabase, user } = auth;
-    const body = (req.body || {}) as {
-      sessionId?: string;
-      deviceLabel?: string;
-      preserveIfValid?: boolean;
-    };
+    const body = (req.body || {}) as { sessionId?: string; deviceLabel?: string };
     const headerSid =
       typeof req.headers['x-fervec-session-id'] === 'string' ? req.headers['x-fervec-session-id'].trim() : '';
-    const providedTokenOrId =
-      (typeof body.sessionId === 'string' && body.sessionId.trim()) || headerSid || undefined;
-
-    let dbSession: { sessionId?: string | null; expiresAt?: string | null } | null = null;
-    if (body.preserveIfValid && providedTokenOrId) {
-      try {
-        const { data, error } = await supabase
-          .from('user_active_sessions')
-          .select('session_id, expires_at')
-          .eq('user_id', user.id)
-          .maybeSingle();
-        if (!error && data && typeof data.session_id === 'string') {
-          dbSession = {
-            sessionId: data.session_id,
-            expiresAt: typeof data.expires_at === 'string' ? data.expires_at : null,
-          };
-        } else if (error && isMissingVersioningColumnError(error)) {
-          const legacyRes = await supabase
-            .from('user_active_sessions')
-            .select('session_id')
-            .eq('user_id', user.id)
-            .maybeSingle();
-          if (!legacyRes.error && legacyRes.data && typeof legacyRes.data.session_id === 'string') {
-            dbSession = { sessionId: legacyRes.data.session_id };
-          }
-        }
-      } catch {
-        // Tabela opcional quando SQL migration ainda não foi aplicada
-      }
+    const rawSid = (typeof body.sessionId === 'string' && body.sessionId.trim()) || headerSid;
+    const sid =
+      rawSid && rawSid.length >= 8 && !DUMMY_SESSION_IDS.has(rawSid.toLowerCase())
+        ? rawSid
+        : crypto.randomUUID();
+    const record = singleSessionManager.claimSession(user.id, sid, body.deviceLabel || '');
+    try {
+      await supabase.rpc('claim_active_session', {
+        p_session_id: record.sessionId,
+        p_device_hint: body.deviceLabel || null,
+      });
+    } catch {
+      // RPC opcional quando SQL migration ainda não foi aplicada
     }
-
-    const record = singleSessionManager.claimSession(user.id, {
-      providedTokenOrId,
-      deviceLabel: body.deviceLabel || '',
-      preserveIfValid: Boolean(body.preserveIfValid),
-      dbSession,
-    });
-
-    if (!record.preserved) {
-      try {
-        const rpcRes = await supabase.rpc('claim_active_session', {
-          p_session_id: record.sessionId,
-          p_device_hint: body.deviceLabel || null,
-          p_expires_at: record.expiresAt,
-        });
-        if (
-          rpcRes.error &&
-          /function|signature|parameter|p_expires_at/i.test(String(rpcRes.error.message || ''))
-        ) {
-          await supabase.rpc('claim_active_session', {
-            p_session_id: record.sessionId,
-            p_device_hint: body.deviceLabel || null,
-          });
-        }
-      } catch {
-        // RPC opcional quando SQL migration ainda não foi aplicada
-      }
-    }
-
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      ok: true,
-      preserved: Boolean(record.preserved),
-      sessionId: record.token,
-      rawSessionId: record.sessionId,
-      expiresAt: record.expiresAt,
-      claimedAt: record.claimedAt,
-    });
+    res.json({ ok: true, sessionId: record.sessionId, claimedAt: record.claimedAt });
   });
 
   app.post('/api/session/logout', async (req: Request, res: Response) => {
@@ -2514,15 +2376,13 @@ export function registerCourseApiRoutes(
     const rawSid = req.headers['x-fervec-session-id'];
     const sid = typeof rawSid === 'string' ? rawSid.trim() : '';
     if (sid) {
-      const cleared = singleSessionManager.clearSession(auth.user.id, sid);
-      if (cleared.cleared && cleared.sessionId) {
-        try {
-          await auth.supabase.rpc('clear_active_session', {
-            p_session_id: cleared.sessionId,
-          });
-        } catch {
-          // optional
-        }
+      singleSessionManager.clearSession(auth.user.id, sid);
+      try {
+        await auth.supabase.rpc('clear_active_session', {
+          p_session_id: sid,
+        });
+      } catch {
+        // optional
       }
     }
     res.json({ ok: true });
@@ -2700,327 +2560,186 @@ export function registerCourseApiRoutes(
       res.status(400).json({ ok: false, error: 'ID do pedido inválido.' });
       return;
     }
+    const body = (req.body || {}) as { reason?: string };
 
-    const lockKey = `${user.id}:${orderId}`;
-    if (inFlightWithdrawals.has(lockKey)) {
+    const { data: orderRow } = await supabase
+      .from('orders')
+      .select('id, user_id, course_id, status, amount_cents, asaas_payment_id, paid_at, created_at')
+      .eq('id', orderId)
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (!orderRow) {
+      res.status(404).json({ ok: false, error: 'Pedido não encontrado para a conta autenticada.' });
+      return;
+    }
+
+    const { data: existingWithdrawal } = await supabase
+      .from('withdrawal_requests')
+      .select('id, status, protocol_code, requested_at')
+      .eq('order_id', orderRow.id)
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (
+      existingWithdrawal ||
+      orderRow.status === 'refund_requested' ||
+      orderRow.status === 'refunded'
+    ) {
       res.status(409).json({
         ok: false,
-        code: 'WITHDRAWAL_IN_FLIGHT',
-        error: 'Solicitação de arrependimento já está em processamento. Aguarde alguns segundos.',
+        code: 'ALREADY_REQUESTED',
+        protocolCode: (existingWithdrawal as { protocol_code?: string } | null)?.protocol_code || null,
+        status: existingWithdrawal?.status || orderRow.status,
+        error: 'Solicitação de arrependimento já registrada para este pedido.',
       });
       return;
     }
-    inFlightWithdrawals.add(lockKey);
 
-    try {
-      const body = (req.body || {}) as { reason?: string };
+    if (orderRow.status !== 'paid') {
+      res.status(400).json({
+        ok: false,
+        error: 'A solicitação de arrependimento Art. 49 CDC aplica-se apenas a pedidos com pagamento confirmado.',
+      });
+      return;
+    }
 
-      const { data: orderRow } = await supabase
-        .from('orders')
-        .select('id, user_id, course_id, status, amount_cents, asaas_payment_id, paid_at, created_at')
-        .eq('id', orderId)
-        .eq('user_id', user.id)
-        .maybeSingle();
+    const paidTime = Date.parse(String(orderRow.paid_at || orderRow.created_at || ''));
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(paidTime) || Date.now() - paidTime > sevenDaysMs) {
+      res.status(400).json({
+        ok: false,
+        code: 'WITHDRAWAL_WINDOW_EXPIRED',
+        error: 'O prazo legal de 7 dias corridos (Art. 49 do CDC) para este pedido já foi encerrado.',
+      });
+      return;
+    }
 
-      if (!orderRow) {
-        res.status(404).json({ ok: false, error: 'Pedido não encontrado para a conta autenticada.' });
-        return;
+    const nowIso = new Date().toISOString();
+    const protocolCode = `ARR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const cleanReason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 400)
+        : 'Arrependimento Art. 49 CDC (7 dias)';
+
+    let withdrawalStatus: 'requested' | 'approved_refund_pending' | 'refunded' = 'approved_refund_pending';
+    let nextOrderStatus: 'refund_requested' | 'refunded' = 'refund_requested';
+    let refundProviderId: string | null = null;
+    let refundProviderStatus: string | null = null;
+
+    const asaasEnv =
+      String(process.env.ASAAS_ENVIRONMENT || '').trim().toLowerCase() === 'production'
+        ? 'production'
+        : 'sandbox';
+    const asaasKey =
+      asaasEnv === 'production'
+        ? process.env.ASAAS_API_KEY?.trim()
+        : process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim();
+
+    if (asaasKey && orderRow.asaas_payment_id) {
+      const baseUrl =
+        asaasEnv === 'production'
+          ? (process.env.ASAAS_API_URL || 'https://api.asaas.com/v3').replace(/\/+$/, '')
+          : (process.env.ASAAS_SANDBOX_URL || 'https://api-sandbox.asaas.com/v3').replace(/\/+$/, '');
+      try {
+        const refundRes = await fetch(
+          `${baseUrl}/payments/${encodeURIComponent(String(orderRow.asaas_payment_id))}/refund`,
+          {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+              access_token: asaasKey,
+            },
+            body: JSON.stringify({ description: `Arrependimento Art. 49 CDC — Protocolo ${protocolCode}` }),
+            signal: AbortSignal.timeout(6000),
+          }
+        );
+        const refundJson = (await refundRes.json().catch(() => ({}))) as {
+          id?: string;
+          status?: string;
+        };
+        if (refundRes.ok) {
+          withdrawalStatus = 'refunded';
+          nextOrderStatus = 'refunded';
+          refundProviderId = refundJson.id || String(orderRow.asaas_payment_id);
+          refundProviderStatus = refundJson.status || 'REFUNDED';
+        } else {
+          refundProviderStatus = `PENDING_MANUAL_${refundRes.status}`;
+        }
+      } catch {
+        refundProviderStatus = 'PENDING_MANUAL_TIMEOUT';
       }
+    }
 
-      const { data: existingWithdrawal } = await supabase
-        .from('withdrawal_requests')
-        .select('id, status, protocol_code, requested_at')
-        .eq('order_id', orderRow.id)
-        .eq('user_id', user.id)
-        .maybeSingle();
+    const baseWithdrawalRow = {
+      user_id: user.id,
+      order_id: orderRow.id,
+      course_id: orderRow.course_id,
+      reason: cleanReason,
+      status: withdrawalStatus,
+      requested_at: nowIso,
+      processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
+    };
 
-      const existingStatus = String(existingWithdrawal?.status || '');
-      const isRetryAfterFailure = existingStatus === 'refund_failed';
+    let insertRes = await supabase.from('withdrawal_requests').insert({
+      ...baseWithdrawalRow,
+      protocol_code: protocolCode,
+      refund_provider_id: refundProviderId,
+      refund_provider_status: refundProviderStatus,
+    });
 
-      if (
-        !isRetryAfterFailure &&
-        (existingWithdrawal ||
-          orderRow.status === 'refund_requested' ||
-          orderRow.status === 'refunded')
-      ) {
+    if (insertRes.error && isMissingVersioningColumnError(insertRes.error)) {
+      insertRes = await supabase.from('withdrawal_requests').insert(baseWithdrawalRow);
+    }
+
+    if (insertRes.error) {
+      const dup = insertRes.error.code === '23505' || /duplicate/i.test(insertRes.error.message || '');
+      if (dup) {
         res.status(409).json({
           ok: false,
           code: 'ALREADY_REQUESTED',
-          protocolCode: (existingWithdrawal as { protocol_code?: string } | null)?.protocol_code || null,
-          status: existingWithdrawal?.status || orderRow.status,
           error: 'Solicitação de arrependimento já registrada para este pedido.',
         });
         return;
       }
-
-      if (
-        !isRetryAfterFailure &&
-        orderRow.status !== 'paid'
-      ) {
-        res.status(400).json({
-          ok: false,
-          error: 'A solicitação de arrependimento Art. 49 CDC aplica-se apenas a pedidos com pagamento confirmado.',
-        });
-        return;
-      }
-
-      if (
-        isRetryAfterFailure &&
-        orderRow.status !== 'paid' &&
-        orderRow.status !== 'refund_requested'
-      ) {
-        res.status(400).json({
-          ok: false,
-          error: 'O status atual deste pedido não permite retentativa de estorno.',
-        });
-        return;
-      }
-
-      const paidTime = Date.parse(String(orderRow.paid_at || orderRow.created_at || ''));
-      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-      if (!isRetryAfterFailure && (!Number.isFinite(paidTime) || Date.now() - paidTime > sevenDaysMs)) {
-        res.status(400).json({
-          ok: false,
-          code: 'WITHDRAWAL_WINDOW_EXPIRED',
-          error: 'O prazo legal de 7 dias corridos (Art. 49 do CDC) para este pedido já foi encerrado.',
-        });
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const protocolCode =
-        isRetryAfterFailure && typeof existingWithdrawal?.protocol_code === 'string' && existingWithdrawal.protocol_code
-          ? existingWithdrawal.protocol_code
-          : `ARR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const requestedAt =
-        isRetryAfterFailure && typeof existingWithdrawal?.requested_at === 'string' && existingWithdrawal.requested_at
-          ? existingWithdrawal.requested_at
-          : nowIso;
-      const cleanReason =
-        typeof body.reason === 'string' && body.reason.trim()
-          ? body.reason.trim().slice(0, 400)
-          : 'Arrependimento Art. 49 CDC (7 dias)';
-
-      let withdrawalStatus: 'requested' | 'approved_refund_pending' | 'refunded' | 'refund_failed' =
-        'approved_refund_pending';
-      let nextOrderStatus: 'refund_requested' | 'refunded' = 'refund_requested';
-      let refundProviderId: string | null = null;
-      let refundProviderStatus: string | null = null;
-
-      const asaasEnv =
-        String(process.env.ASAAS_ENVIRONMENT || '').trim().toLowerCase() === 'production'
-          ? 'production'
-          : 'sandbox';
-      const asaasKey =
-        asaasEnv === 'production'
-          ? process.env.ASAAS_API_KEY?.trim()
-          : process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim();
-
-      if (Number(orderRow.amount_cents || 0) === 0 && !orderRow.asaas_payment_id) {
-        withdrawalStatus = 'refunded';
-        nextOrderStatus = 'refunded';
-        refundProviderStatus = 'FREE_ORDER_CANCELED';
-      } else if (asaasKey && orderRow.asaas_payment_id) {
-        const baseUrl =
-          asaasEnv === 'production'
-            ? (process.env.ASAAS_API_URL || 'https://api.asaas.com/v3').replace(/\/+$/, '')
-            : (process.env.ASAAS_SANDBOX_URL || 'https://api-sandbox.asaas.com/v3').replace(/\/+$/, '');
-        try {
-          const refundRes = await fetch(
-            `${baseUrl}/payments/${encodeURIComponent(String(orderRow.asaas_payment_id))}/refund`,
-            {
-              method: 'POST',
-              headers: {
-                Accept: 'application/json',
-                'Content-Type': 'application/json',
-                access_token: asaasKey,
-              },
-              body: JSON.stringify({ description: `Arrependimento Art. 49 CDC — Protocolo ${protocolCode}` }),
-              signal: AbortSignal.timeout(6000),
-            }
-          );
-          const refundJson = (await refundRes.json().catch(() => ({}))) as {
-            id?: string;
-            status?: string;
-          };
-
-          if (refundRes.ok) {
-            refundProviderId = refundJson.id || String(orderRow.asaas_payment_id);
-            let verifiedStatus = String(refundJson.status || '').toUpperCase();
-
-            if (verifiedStatus !== 'REFUNDED') {
-              try {
-                const checkRes = await fetch(
-                  `${baseUrl}/payments/${encodeURIComponent(String(orderRow.asaas_payment_id))}`,
-                  {
-                    method: 'GET',
-                    headers: { Accept: 'application/json', access_token: asaasKey },
-                    signal: AbortSignal.timeout(4000),
-                  }
-                );
-                if (checkRes.ok) {
-                  const checkJson = (await checkRes.json().catch(() => ({}))) as { status?: string };
-                  if (checkJson.status) verifiedStatus = String(checkJson.status).toUpperCase();
-                }
-              } catch {
-                // Keep initial response status if GET verification times out
-              }
-            }
-
-            if (verifiedStatus === 'REFUNDED') {
-              withdrawalStatus = 'refunded';
-              nextOrderStatus = 'refunded';
-              refundProviderStatus = 'REFUNDED';
-            } else {
-              withdrawalStatus = 'approved_refund_pending';
-              nextOrderStatus = 'refund_requested';
-              refundProviderStatus = verifiedStatus || 'REFUND_REQUESTED';
-            }
-          } else {
-            withdrawalStatus = 'refund_failed';
-            nextOrderStatus = 'refund_requested';
-            refundProviderStatus = `ASAAS_HTTP_${refundRes.status}`;
-          }
-        } catch {
-          withdrawalStatus = 'refund_failed';
-          nextOrderStatus = 'refund_requested';
-          refundProviderStatus = 'ASAAS_TIMEOUT_OR_NETWORK';
-        }
-      } else {
-        refundProviderStatus = 'PENDING_MANUAL_NO_PROVIDER_KEY';
-      }
-
-      const dbWriter = getServiceSupabaseClient() ?? supabase;
-
-      if (isRetryAfterFailure && existingWithdrawal?.id) {
-        const updatePayload: Record<string, unknown> = {
-          status: withdrawalStatus,
-          reason: cleanReason,
-          processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
-          refund_provider_id: refundProviderId,
-          refund_provider_status: refundProviderStatus,
-          updated_at: nowIso,
-        };
-        let updateRes = await dbWriter
-          .from('withdrawal_requests')
-          .update(updatePayload)
-          .eq('id', existingWithdrawal.id)
-          .eq('user_id', user.id);
-
-        if (updateRes.error && isMissingVersioningColumnError(updateRes.error)) {
-          updateRes = await dbWriter
-            .from('withdrawal_requests')
-            .update({
-              status: withdrawalStatus === 'refund_failed' ? 'approved_refund_pending' : withdrawalStatus,
-              reason: cleanReason,
-              processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
-              updated_at: nowIso,
-            })
-            .eq('id', existingWithdrawal.id)
-            .eq('user_id', user.id);
-        }
-
-        if (updateRes.error) {
-          res.status(500).json({
-            ok: false,
-            error: 'Não foi possível atualizar o status da solicitação de arrependimento.',
-          });
-          return;
-        }
-      } else {
-        const baseWithdrawalRow = {
-          user_id: user.id,
-          order_id: orderRow.id,
-          course_id: orderRow.course_id,
-          reason: cleanReason,
-          status: withdrawalStatus,
-          requested_at: requestedAt,
-          processed_at: withdrawalStatus === 'refunded' ? nowIso : null,
-        };
-
-        let insertRes = await dbWriter.from('withdrawal_requests').insert({
-          ...baseWithdrawalRow,
-          protocol_code: protocolCode,
-          refund_provider_id: refundProviderId,
-          refund_provider_status: refundProviderStatus,
-        });
-
-        if (insertRes.error && isMissingVersioningColumnError(insertRes.error)) {
-          insertRes = await dbWriter.from('withdrawal_requests').insert({
-            ...baseWithdrawalRow,
-            status: withdrawalStatus === 'refund_failed' ? 'approved_refund_pending' : withdrawalStatus,
-          });
-        }
-
-        if (insertRes.error) {
-          const dup = insertRes.error.code === '23505' || /duplicate/i.test(insertRes.error.message || '');
-          if (dup) {
-            res.status(409).json({
-              ok: false,
-              code: 'ALREADY_REQUESTED',
-              error: 'Solicitação de arrependimento já registrada para este pedido.',
-            });
-            return;
-          }
-          res.status(500).json({
-            ok: false,
-            error: 'Não foi possível registrar a solicitação de arrependimento no banco de dados.',
-          });
-          return;
-        }
-      }
-
-      const { error: orderUpdateErr } = await dbWriter
-        .from('orders')
-        .update({ status: nextOrderStatus, updated_at: nowIso })
-        .eq('id', orderRow.id)
-        .eq('user_id', user.id);
-
-      if (orderUpdateErr) {
-        res.status(500).json({
-          ok: false,
-          error: 'Protocolo criado, mas falhou ao atualizar o status do pedido.',
-        });
-        return;
-      }
-
-      // Verifica se existe outro pedido pago distinto para este curso antes de revogar matrícula
-      const { data: remainingPaidOrders } = await dbWriter
-        .from('orders')
-        .select('id')
-        .eq('user_id', user.id)
-        .eq('course_id', orderRow.course_id)
-        .eq('status', 'paid');
-
-      const hasAnotherPaidOrder = Array.isArray(remainingPaidOrders)
-        ? remainingPaidOrders.some((row) => String((row as { id?: unknown }).id || '') !== orderRow.id)
-        : false;
-
-      if (!hasAnotherPaidOrder) {
-        await dbWriter
-          .from('student_enrollments')
-          .update({ status: 'canceled', updated_at: nowIso })
-          .eq('user_id', user.id)
-          .eq('course_id', orderRow.course_id);
-      }
-
-      res.json({
-        ok: true,
-        orderId: orderRow.id,
-        protocolCode,
-        status: nextOrderStatus,
-        withdrawalStatus,
-        refundProviderStatus,
-        message:
-          withdrawalStatus === 'refunded'
-            ? `Protocolo ${protocolCode}: arrependimento Art. 49 CDC confirmado e estorno liquidado junto ao meio de pagamento.`
-            : withdrawalStatus === 'refund_failed'
-              ? `Protocolo ${protocolCode} registrado e acesso revogado, mas o gateway retornou falha temporária no estorno (${refundProviderStatus}). Tente novamente ou contate fervecrgastronomia@gmail.com.`
-              : `Solicitação de arrependimento (Art. 49 do CDC) registrada sob protocolo ${protocolCode}. O acesso ao curso foi revogado e o estorno segue em processamento pelo meio de pagamento original; dúvidas: fervecrgastronomia@gmail.com.`,
+      res.status(500).json({
+        ok: false,
+        error: 'Não foi possível registrar a solicitação de arrependimento no banco de dados.',
       });
-    } finally {
-      inFlightWithdrawals.delete(lockKey);
+      return;
     }
+
+    const { error: orderUpdateErr } = await supabase
+      .from('orders')
+      .update({ status: nextOrderStatus, updated_at: nowIso })
+      .eq('id', orderRow.id)
+      .eq('user_id', user.id);
+
+    if (orderUpdateErr) {
+      res.status(500).json({
+        ok: false,
+        error: 'Protocolo criado, mas falhou ao atualizar o status do pedido.',
+      });
+      return;
+    }
+
+    // Revoga matrícula comercial mantendo intacto o histórico auditável de assessment_attempts e certificates
+    await supabase
+      .from('student_enrollments')
+      .update({ status: 'canceled', updated_at: nowIso })
+      .eq('user_id', user.id)
+      .eq('course_id', orderRow.course_id);
+
+    res.json({
+      ok: true,
+      orderId: orderRow.id,
+      protocolCode,
+      status: nextOrderStatus,
+      withdrawalStatus,
+      message:
+        `Solicitação de arrependimento (Art. 49 do CDC) registrada sob protocolo ${protocolCode}. O acesso ao curso foi revogado e o estorno segue pelo meio de pagamento original; dúvidas: fervecrgastronomia@gmail.com.`,
+    });
   });
 
   // Admin-only financial telemetry, kill-switch visibility, and masked audit summary
@@ -3045,13 +2764,11 @@ export function registerCourseApiRoutes(
 
     const guardTelemetry = financialGuard.getTelemetry();
     const priceCheck = isCoursePriceConfirmedForProduction();
-    const launchLock = evaluateProductionLaunchLock();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       financialGuard: guardTelemetry,
       priceConfirmation: priceCheck,
-      launchLock,
       supplierMaskedCpf: maskCpfForLogs(SUPPLIER_IDENTITY.cpf),
       addressPending: SUPPLIER_IDENTITY.addressPending,
       singleSessionActiveCount: singleSessionManager.getActiveCount(),
