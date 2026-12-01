@@ -1,72 +1,114 @@
-import type { EvaluatedCourseProgress } from './courseProgressEngine';
+import { PHASE_1_OFFLINE_ONLY, SUPABASE_CONNECTED } from '../config/integrationPhase';
 
 export const OFFICIAL_ADMIN_EMAIL = 'fervecrgastronomia@gmail.com';
 
-export type CourseActionGateResult = 'allow' | 'login' | 'payments';
+export const COURSE_PROTECTED_ROUTES = new Set([
+  'courses',
+  'course',
+  'lesson',
+  'recipe',
+  'recipeReview',
+  'questions',
+  'review',
+  'exam',
+]);
 
-export function isOfficialAdminAccount(params: {
+export const CERTIFICATE_PROTECTED_ROUTES = new Set([
+  'certificate',
+  'carbonara-cert',
+]);
+
+export interface AdminAccessContext {
   email?: string | null;
   authSource?: string | null;
-  isOfflinePhase1: boolean;
-  serverCanAccessAdmin?: boolean;
-}): boolean {
-  const normalizedEmail = String(params.email || '').trim().toLowerCase();
-  if (normalizedEmail !== OFFICIAL_ADMIN_EMAIL) {
-    return false;
-  }
-  if (params.isOfflinePhase1) {
-    return true;
-  }
-  return params.authSource === 'supabase' && Boolean(params.serverCanAccessAdmin);
+  canAccessAdminPanel?: boolean | null;
 }
 
-export function hasCoursePurchaseAccess(params: {
-  isAdmin: boolean;
-  hasProvisionalEntitlement?: boolean;
-  paymentIsEnrolled?: boolean;
-  workspaceIsEnrolled?: boolean;
-}): boolean {
+export interface CourseAccessContext extends AdminAccessContext {
+  hasPhase1Entitlement?: boolean;
+  isEnrolledInWorkspace?: boolean;
+  isEnrolledInPaymentSummary?: boolean;
+}
+
+export interface CertificateAccessContext extends CourseAccessContext {
+  courseCertificateUnlocked?: boolean;
+  canBypassExamForCertificates?: boolean;
+  hasIssuedCertificate?: boolean;
+  eligibleForServerCertificate?: boolean;
+}
+
+export function normalizeAccountEmail(email?: string | null): string {
+  return String(email || '').trim().toLowerCase();
+}
+
+export function isOfficialAdminAccount(ctx: AdminAccessContext): boolean {
+  const cleanEmail = normalizeAccountEmail(ctx.email);
+  if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
+    return cleanEmail === OFFICIAL_ADMIN_EMAIL;
+  }
+  return ctx.authSource === 'supabase' && Boolean(ctx.canAccessAdminPanel);
+}
+
+export function hasCoursePurchaseAccess(ctx: CourseAccessContext): boolean {
+  if (isOfficialAdminAccount(ctx)) return true;
+  if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
+    return Boolean(ctx.hasPhase1Entitlement);
+  }
+  return Boolean(ctx.isEnrolledInWorkspace || ctx.isEnrolledInPaymentSummary);
+}
+
+export function canAccessCoursesRoute(ctx: CourseAccessContext): boolean {
+  return hasCoursePurchaseAccess(ctx);
+}
+
+export function canAccessCertificateRoute(ctx: CertificateAccessContext): boolean {
+  if (isOfficialAdminAccount(ctx)) return true;
+  if (!hasCoursePurchaseAccess(ctx)) return false;
+
+  if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
+    return Boolean(ctx.courseCertificateUnlocked);
+  }
+
+  if (ctx.canBypassExamForCertificates) return true;
   return Boolean(
-    params.isAdmin ||
-      params.workspaceIsEnrolled ||
-      params.paymentIsEnrolled ||
-      params.hasProvisionalEntitlement
+    ctx.courseCertificateUnlocked &&
+      (ctx.eligibleForServerCertificate || ctx.hasIssuedCertificate || ctx.courseCertificateUnlocked)
   );
 }
 
-export function isFullCourseCompletedForCertificate(
-  evaluated: Pick<EvaluatedCourseProgress, 'completedModulesCount' | 'modules'>
-): boolean {
-  if (!evaluated || !Array.isArray(evaluated.modules) || evaluated.modules.length === 0) {
-    return false;
-  }
-  return (
-    evaluated.completedModulesCount >= evaluated.modules.length &&
-    evaluated.modules.every((mod) => Boolean(mod.certificateUnlocked && mod.examPassed))
-  );
+export function isCourseProtectedRoute(route: string): boolean {
+  return COURSE_PROTECTED_ROUTES.has(route);
 }
 
-export function canAccessCertificateTab(params: {
-  isAdmin: boolean;
-  hasCoursePurchase: boolean;
-  isFullCourseCompleted: boolean;
-}): boolean {
-  if (params.isAdmin) {
-    return true;
-  }
-  return Boolean(params.hasCoursePurchase && params.isFullCourseCompleted);
+export function isCertificateProtectedRoute(route: string): boolean {
+  return CERTIFICATE_PROTECTED_ROUTES.has(route);
 }
 
-export function resolveCourseActionGate(params: {
-  isAuthenticated: boolean;
-  isAdmin: boolean;
-  hasCoursePurchase: boolean;
-}): CourseActionGateResult {
-  if (!params.isAuthenticated) {
-    return 'login';
+export function resolveGuardedRoute(
+  requestedRoute: string,
+  ctx: CertificateAccessContext
+): {
+  allowed: boolean;
+  targetRoute: string;
+  reason: 'ok' | 'admin_restricted' | 'course_purchase_required' | 'course_completion_required';
+} {
+  if (requestedRoute === 'admin' && !isOfficialAdminAccount(ctx)) {
+    return { allowed: false, targetRoute: 'home', reason: 'admin_restricted' };
   }
-  if (params.isAdmin || params.hasCoursePurchase) {
-    return 'allow';
+
+  if (isCourseProtectedRoute(requestedRoute) && !canAccessCoursesRoute(ctx)) {
+    return { allowed: false, targetRoute: 'sales', reason: 'course_purchase_required' };
   }
-  return 'payments';
+
+  if (isCertificateProtectedRoute(requestedRoute) && !canAccessCertificateRoute(ctx)) {
+    return {
+      allowed: false,
+      targetRoute: hasCoursePurchaseAccess(ctx) ? 'progress' : 'sales',
+      reason: hasCoursePurchaseAccess(ctx)
+        ? 'course_completion_required'
+        : 'course_purchase_required',
+    };
+  }
+
+  return { allowed: true, targetRoute: requestedRoute, reason: 'ok' };
 }

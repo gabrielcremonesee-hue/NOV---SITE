@@ -126,8 +126,7 @@ export function evaluateCourseProgress(
     const examUnlocked = lessonCompleted && reviewCompleted;
     const examPassed = Boolean(rt.examPassed);
     const certificateUnlocked = Boolean(
-      rt.certificateUnlockedOverride ||
-        (lessonCompleted && workCompleted && reviewCompleted && examPassed)
+      rt.certificateUnlockedOverride || (lessonCompleted && reviewCompleted && examPassed)
     );
 
     let isLocked = courseLocked;

@@ -1452,7 +1452,7 @@ function renderView() {
   if (activeId === 'home') startHomePromoCarousel();
   else stopHomePromoCarousel();
 
-  if (activeId === 'book') drawReader();
+  if (activeId === 'book' && !isDemoMode()) drawReader();
   if (activeId === 'assistant') {
     if (state.assistantTab === 'chat') renderChat();
     else renderVoiceTranscripts();
@@ -1471,7 +1471,12 @@ function isMobile() {
       pageMode: state.bookPageMode || 'single',
     });
   }
-  return matchMedia('(max-width:650px)').matches || (document.querySelector('#main')?.clientWidth || 460) < 680;
+  return (
+    matchMedia('(max-width:650px)').matches ||
+    (document.querySelector('.app-home-master-wrap')?.clientWidth ||
+      document.querySelector('#main')?.clientWidth ||
+      460) < 680
+  );
 }
 
 function pageTitle(n) {
@@ -1986,6 +1991,22 @@ function readerView() {
 
   if (isFs) return stageHtml;
 
+  const demo = isDemoMode();
+  const masterStageBody = demo
+    ? ''
+    : '<div class="reader-master-stage-wrap">' +
+      '<div id="book-bookmark-layer">' +
+      bookBookmarkOverlaysMarkup() +
+      '</div>' +
+      '<div class="book-stage ' +
+      (zoom > 1 ? 'is-zoomed' : '') +
+      '" id="book-stage"><div class="book-page left mobile-page" id="page-left"><canvas></canvas><div class="page-ribbon-slot" data-page-slot="left">' +
+      leftRibbon +
+      '</div></div><div class="book-gutter"></div><div class="book-page right" id="page-right" style="display:none"><canvas></canvas><div class="page-ribbon-slot" data-page-slot="right">' +
+      rightRibbon +
+      '</div></div><div class="book-shade"></div><div class="turn-sheet mobile" id="turn-sheet"><div class="sheet-face sheet-front"><canvas id="turn-front"></canvas></div><div class="sheet-face sheet-back"><canvas id="turn-back"></canvas></div></div><button class="page-hit prev" data-action="prev" aria-label="Página anterior"></button><button class="page-hit next" data-action="next" aria-label="Próxima página"></button><div class="loading" id="book-loading">Abrindo página original…</div></div>' +
+      '</div>';
+
   return (
     '<div class="app-home-master-wrap">' +
     '<div class="master-image-canvas">' +
@@ -1997,18 +2018,7 @@ function readerView() {
     '</span><p>' +
     escapeHtml(title) +
     '</p></div>' +
-    '<div class="reader-master-stage-wrap">' +
-    '<div id="book-bookmark-layer">' +
-    bookBookmarkOverlaysMarkup() +
-    '</div>' +
-    '<div class="book-stage ' +
-    (zoom > 1 ? 'is-zoomed' : '') +
-    '" id="book-stage"><div class="book-page left mobile-page" id="page-left"><canvas></canvas><div class="page-ribbon-slot" data-page-slot="left">' +
-    leftRibbon +
-    '</div></div><div class="book-gutter"></div><div class="book-page right" id="page-right" style="display:none"><canvas></canvas><div class="page-ribbon-slot" data-page-slot="right">' +
-    rightRibbon +
-    '</div></div><div class="book-shade"></div><div class="turn-sheet mobile" id="turn-sheet"><div class="sheet-face sheet-front"><canvas id="turn-front"></canvas></div><div class="sheet-face sheet-back"><canvas id="turn-back"></canvas></div></div><button class="page-hit prev" data-action="prev" aria-label="Página anterior"></button><button class="page-hit next" data-action="next" aria-label="Próxima página"></button><div class="loading" id="book-loading">Abrindo página original…</div></div>' +
-    '</div>' +
+    masterStageBody +
     '<div class="interactive-overlay-layer">' +
     masterSubpageChromeMarkup({
       menu: [0.6, 3.8, 7.2, 3.7],

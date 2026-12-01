@@ -1,178 +1,95 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OFFICIAL_ADMIN_EMAIL,
-  canAccessCertificateTab,
+  canAccessCertificateRoute,
+  canAccessCoursesRoute,
   hasCoursePurchaseAccess,
-  isFullCourseCompletedForCertificate,
   isOfficialAdminAccount,
-  resolveCourseActionGate,
+  OFFICIAL_ADMIN_EMAIL,
+  resolveGuardedRoute,
 } from './accessControl';
 
-test('isOfficialAdminAccount strictly allows only the official FerveC ADM email', () => {
-  assert.equal(
-    isOfficialAdminAccount({
-      email: OFFICIAL_ADMIN_EMAIL,
-      authSource: 'local',
-      isOfflinePhase1: true,
-    }),
-    true
-  );
-  assert.equal(
-    isOfficialAdminAccount({
-      email: 'FERVECRGASTRONOMIA@GMAIL.COM',
-      authSource: 'supabase',
-      isOfflinePhase1: false,
-      serverCanAccessAdmin: true,
-    }),
-    true
-  );
-  assert.equal(
-    isOfficialAdminAccount({
-      email: 'aluno@example.com',
-      authSource: 'local',
-      isOfflinePhase1: true,
-    }),
-    false
-  );
-  assert.equal(
-    isOfficialAdminAccount({
-      email: null,
-      authSource: null,
-      isOfflinePhase1: true,
-    }),
-    false
-  );
-  // In connected mode, local profile or missing server admin claim cannot enter ADM
-  assert.equal(
-    isOfficialAdminAccount({
-      email: OFFICIAL_ADMIN_EMAIL,
-      authSource: 'local',
-      isOfflinePhase1: false,
-      serverCanAccessAdmin: true,
-    }),
-    false
-  );
-  assert.equal(
-    isOfficialAdminAccount({
-      email: OFFICIAL_ADMIN_EMAIL,
-      authSource: 'supabase',
-      isOfflinePhase1: false,
-      serverCanAccessAdmin: false,
-    }),
-    false
-  );
+test('isOfficialAdminAccount grants access exclusively to official admin account', () => {
+  assert.equal(isOfficialAdminAccount({ email: OFFICIAL_ADMIN_EMAIL }), true);
+  assert.equal(isOfficialAdminAccount({ email: '  FerveCRGastronomia@Gmail.COM ' }), true);
+  assert.equal(isOfficialAdminAccount({ email: 'aluno@fervec.com' }), false);
+  assert.equal(isOfficialAdminAccount({ email: null }), false);
 });
 
-test('resolveCourseActionGate routes guests to login, unpaid users to payments, and purchasers/ADM through', () => {
-  assert.equal(
-    resolveCourseActionGate({
-      isAuthenticated: false,
-      isAdmin: false,
-      hasCoursePurchase: false,
-    }),
-    'login'
-  );
-  assert.equal(
-    resolveCourseActionGate({
-      isAuthenticated: true,
-      isAdmin: false,
-      hasCoursePurchase: false,
-    }),
-    'payments'
-  );
-  assert.equal(
-    resolveCourseActionGate({
-      isAuthenticated: true,
-      isAdmin: false,
-      hasCoursePurchase: true,
-    }),
-    'allow'
-  );
-  assert.equal(
-    resolveCourseActionGate({
-      isAuthenticated: true,
-      isAdmin: true,
-      hasCoursePurchase: false,
-    }),
-    'allow'
-  );
+test('visitors and unpurchased students cannot access Meus cursos and redirect to Cozinhas (sales)', () => {
+  const visitor = { email: null, hasPhase1Entitlement: false };
+  const unpurchasedStudent = { email: 'aluno@teste.com', hasPhase1Entitlement: false };
+
+  assert.equal(hasCoursePurchaseAccess(visitor), false);
+  assert.equal(canAccessCoursesRoute(visitor), false);
+  assert.equal(canAccessCoursesRoute(unpurchasedStudent), false);
+
+  assert.deepEqual(resolveGuardedRoute('courses', visitor), {
+    allowed: false,
+    targetRoute: 'sales',
+    reason: 'course_purchase_required',
+  });
+  assert.deepEqual(resolveGuardedRoute('lesson', unpurchasedStudent), {
+    allowed: false,
+    targetRoute: 'sales',
+    reason: 'course_purchase_required',
+  });
 });
 
-test('hasCoursePurchaseAccess unlocks for ADM, workspace enrollment, payment enrollment, or provisional entitlement', () => {
-  assert.equal(hasCoursePurchaseAccess({ isAdmin: false }), false);
-  assert.equal(hasCoursePurchaseAccess({ isAdmin: true }), true);
-  assert.equal(
-    hasCoursePurchaseAccess({ isAdmin: false, hasProvisionalEntitlement: true }),
-    true
-  );
-  assert.equal(
-    hasCoursePurchaseAccess({ isAdmin: false, paymentIsEnrolled: true }),
-    true
-  );
-  assert.equal(
-    hasCoursePurchaseAccess({ isAdmin: false, workspaceIsEnrolled: true }),
-    true
-  );
+test('students cannot access Certificados until the entire course is completed', () => {
+  const purchasedIncomplete = {
+    email: 'aluno@teste.com',
+    hasPhase1Entitlement: true,
+    courseCertificateUnlocked: false,
+  };
+  const purchasedComplete = {
+    email: 'aluno@teste.com',
+    hasPhase1Entitlement: true,
+    courseCertificateUnlocked: true,
+  };
+
+  assert.equal(canAccessCoursesRoute(purchasedIncomplete), true);
+  assert.equal(canAccessCertificateRoute(purchasedIncomplete), false);
+  assert.deepEqual(resolveGuardedRoute('certificate', purchasedIncomplete), {
+    allowed: false,
+    targetRoute: 'progress',
+    reason: 'course_completion_required',
+  });
+  assert.deepEqual(resolveGuardedRoute('carbonara-cert', purchasedIncomplete), {
+    allowed: false,
+    targetRoute: 'progress',
+    reason: 'course_completion_required',
+  });
+
+  assert.equal(canAccessCertificateRoute(purchasedComplete), true);
+  assert.deepEqual(resolveGuardedRoute('certificate', purchasedComplete), {
+    allowed: true,
+    targetRoute: 'certificate',
+    reason: 'ok',
+  });
 });
 
-test('isFullCourseCompletedForCertificate requires all modules completed and passed', () => {
-  const partialCourse = {
-    completedModulesCount: 1,
-    modules: [
-      { certificateUnlocked: true, examPassed: true },
-      { certificateUnlocked: false, examPassed: false },
-      { certificateUnlocked: false, examPassed: false },
-      { certificateUnlocked: false, examPassed: false },
-      { certificateUnlocked: false, examPassed: false },
-      { certificateUnlocked: false, examPassed: false },
-    ],
-  } as Parameters<typeof isFullCourseCompletedForCertificate>[0];
+test('admin route is blocked for non-official accounts and allowed for official admin', () => {
+  assert.deepEqual(resolveGuardedRoute('admin', { email: 'aluno@teste.com' }), {
+    allowed: false,
+    targetRoute: 'home',
+    reason: 'admin_restricted',
+  });
 
-  assert.equal(isFullCourseCompletedForCertificate(partialCourse), false);
-
-  const completeCourse = {
-    completedModulesCount: 6,
-    modules: Array.from({ length: 6 }, () => ({
-      certificateUnlocked: true,
-      examPassed: true,
-    })),
-  } as Parameters<typeof isFullCourseCompletedForCertificate>[0];
-
-  assert.equal(isFullCourseCompletedForCertificate(completeCourse), true);
-});
-
-test('canAccessCertificateTab allows ADM normally and locks students until full course completion', () => {
-  assert.equal(
-    canAccessCertificateTab({
-      isAdmin: true,
-      hasCoursePurchase: false,
-      isFullCourseCompleted: false,
-    }),
-    true
-  );
-  assert.equal(
-    canAccessCertificateTab({
-      isAdmin: false,
-      hasCoursePurchase: false,
-      isFullCourseCompleted: true,
-    }),
-    false
-  );
-  assert.equal(
-    canAccessCertificateTab({
-      isAdmin: false,
-      hasCoursePurchase: true,
-      isFullCourseCompleted: false,
-    }),
-    false
-  );
-  assert.equal(
-    canAccessCertificateTab({
-      isAdmin: false,
-      hasCoursePurchase: true,
-      isFullCourseCompleted: true,
-    }),
-    true
-  );
+  const adminCtx = { email: OFFICIAL_ADMIN_EMAIL };
+  assert.deepEqual(resolveGuardedRoute('admin', adminCtx), {
+    allowed: true,
+    targetRoute: 'admin',
+    reason: 'ok',
+  });
+  assert.deepEqual(resolveGuardedRoute('courses', adminCtx), {
+    allowed: true,
+    targetRoute: 'courses',
+    reason: 'ok',
+  });
+  assert.deepEqual(resolveGuardedRoute('certificate', adminCtx), {
+    allowed: true,
+    targetRoute: 'certificate',
+    reason: 'ok',
+  });
 });

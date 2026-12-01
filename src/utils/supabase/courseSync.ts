@@ -1,7 +1,6 @@
 import { CourseState, ExamAttempt, QuestionAttempt, RecipeProgressEntry } from '../progress';
 import type { QuestionAttemptSnapshot } from '../../data/assessments';
 import type { ProtectedCourseContentPayload, PublicQuizQuestion } from '../../data/coursePublicData';
-import { PHASE_1_OFFLINE_ONLY, SUPABASE_CONNECTED } from '../../config/integrationPhase';
 import { getSupabaseClient } from './client';
 
 export interface ServerCertificateRecord {
@@ -304,27 +303,11 @@ export async function fetchProtectedCourseContent(moduleKey?: string): Promise<{
   data?: ProtectedCourseContentPayload;
 }> {
   try {
-    const qs = moduleKey ? `?moduleKey=${encodeURIComponent(moduleKey)}` : '';
-    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
-      const res = await fetch(`/api/local/course/content${qs}`);
-      const data = (await res.json().catch(() => ({}))) as Partial<ProtectedCourseContentPayload> & {
-        code?: string;
-        error?: string;
-      };
-      if (!res.ok || !data?.ok) {
-        return {
-          ok: false,
-          status: res.status,
-          code: data?.code,
-          error: data?.error || 'Não foi possível carregar o conteúdo do curso.',
-        };
-      }
-      return { ok: true, status: res.status, data: data as ProtectedCourseContentPayload };
-    }
     const token = await getAccessToken();
     if (!token) {
       return { ok: false, status: 401, code: 'AUTH_REQUIRED', error: 'Autenticação necessária.' };
     }
+    const qs = moduleKey ? `?moduleKey=${encodeURIComponent(moduleKey)}` : '';
     const res = await authFetch(`/api/course/content${qs}`);
     const data = (await res.json().catch(() => ({}))) as Partial<ProtectedCourseContentPayload> & {
       code?: string;
@@ -361,37 +344,11 @@ export async function fetchSanitizedAssessmentQuestions(
   questions?: PublicQuizQuestion[];
 }> {
   try {
-    const qs = `?moduleKey=${encodeURIComponent(moduleKey)}&attemptType=${encodeURIComponent(attemptType)}`;
-    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
-      const res = await fetch(`/api/local/assessments/questions${qs}`);
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        code?: string;
-        error?: string;
-        bankVersion?: string;
-        passingScorePercent?: number;
-        questions?: PublicQuizQuestion[];
-      };
-      if (!res.ok || !Array.isArray(data?.questions)) {
-        return {
-          ok: false,
-          status: res.status,
-          code: data?.code,
-          error: data?.error || 'Não foi possível carregar as questões.',
-        };
-      }
-      return {
-        ok: true,
-        status: res.status,
-        bankVersion: data.bankVersion,
-        passingScorePercent: data.passingScorePercent,
-        questions: data.questions,
-      };
-    }
     const token = await getAccessToken();
     if (!token) {
       return { ok: false, status: 401, code: 'AUTH_REQUIRED', error: 'Autenticação necessária.' };
     }
+    const qs = `?moduleKey=${encodeURIComponent(moduleKey)}&attemptType=${encodeURIComponent(attemptType)}`;
     const res = await authFetch(`/api/assessments/questions${qs}`);
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -436,38 +393,6 @@ export async function checkWorkAnswerOnServer(
   error?: string;
 }> {
   try {
-    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
-      const res = await fetch('/api/local/assessments/work-feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ moduleKey, questionIndex, selectedAnswer }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        code?: string;
-        isCorrect?: boolean;
-        correctIndex?: number;
-        explanation?: string;
-        tip?: string;
-        error?: string;
-      };
-      if (!res.ok || !data?.ok) {
-        return {
-          ok: false,
-          status: res.status,
-          code: data?.code,
-          error: data?.error || 'Não foi possível validar a resposta.',
-        };
-      }
-      return {
-        ok: true,
-        status: res.status,
-        isCorrect: Boolean(data.isCorrect),
-        correctIndex: typeof data.correctIndex === 'number' ? data.correctIndex : -1,
-        explanation: String(data.explanation || ''),
-        tip: String(data.tip || ''),
-      };
-    }
     const token = await getAccessToken();
     if (!token) {
       return { ok: false, status: 401, code: 'AUTH_REQUIRED', error: 'Autenticação necessária.' };
@@ -560,36 +485,6 @@ export async function submitAssessmentToServer(payload: {
   displayedOptionOrders?: string[][];
 }): Promise<SubmitAssessmentResponse> {
   try {
-    if (PHASE_1_OFFLINE_ONLY || !SUPABASE_CONNECTED) {
-      const res = await fetch('/api/local/assessments/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        return {
-          ok: false,
-          status: res.status,
-          error: data?.error || 'Erro ao avaliar respostas.',
-        };
-      }
-      return {
-        ok: true,
-        status: res.status,
-        score: data.score,
-        correctCount: data.correctCount,
-        totalQuestions: data.totalQuestions,
-        passed: Boolean(data.passed),
-        bankVersion: typeof data.bankVersion === 'string' ? data.bankVersion : undefined,
-        questionIds: Array.isArray(data.questionIds) ? data.questionIds : undefined,
-        selectedOptionIds: Array.isArray(data.selectedOptionIds) ? data.selectedOptionIds : undefined,
-        questionSnapshots: Array.isArray(data.questionSnapshots)
-          ? (data.questionSnapshots as QuestionAttemptSnapshot[])
-          : undefined,
-        attempt: data.attempt,
-      };
-    }
     const token = await getAccessToken();
     if (!token) {
       return {
@@ -756,57 +651,6 @@ export async function downloadCertificatePdfBlob(certificateCode: string): Promi
     return {
       ok: false,
       error: 'Erro de rede ao baixar o PDF.',
-    };
-  }
-}
-
-export async function renderLocalCertificatePdfBlob(payload: {
-  studentName: string;
-  studentEmail?: string;
-  cpfMasked?: string;
-  courseTitle?: string;
-  workloadLabel?: string;
-  completionDate?: string;
-  certificateCode?: string;
-  completedModules: Array<{
-    id: string;
-    lessonCompleted: boolean;
-    workCompleted: boolean;
-    reviewCompleted: boolean;
-    examPassed: boolean;
-    latestExamScore?: number;
-  }>;
-}): Promise<{
-  ok: boolean;
-  blob?: Blob;
-  filename?: string;
-  error?: string;
-}> {
-  try {
-    const res = await fetch('/api/certificates/render-local-pdf', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      return {
-        ok: false,
-        error: errData?.error || 'Não foi possível gerar o PDF do certificado.',
-      };
-    }
-    const blob = await res.blob();
-    const cd = res.headers.get('Content-Disposition') || '';
-    const match = cd.match(/filename="([^"]+)"/);
-    return {
-      ok: true,
-      blob,
-      filename: match?.[1] || `certificado-fervec-${payload.certificateCode || 'oficial'}.pdf`,
-    };
-  } catch {
-    return {
-      ok: false,
-      error: 'Erro de rede ao gerar o PDF do certificado.',
     };
   }
 }

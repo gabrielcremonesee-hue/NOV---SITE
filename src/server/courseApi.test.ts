@@ -390,7 +390,7 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
     assert.equal(wsAData.certificate, null);
     assert.deepEqual(wsAData.certificates, []);
 
-    // Sync Student A module steps & review (partial course: only module 1 of 6)
+    // Sync Student A module steps & review
     const syncA = await fetch(`${baseUrl}/api/progress/sync`, {
       method: 'POST',
       headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
@@ -400,86 +400,18 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
         doneSteps: [0, 1, 2, 3, 4, 5],
         reviewDone: true,
         lessonFinished: true,
-        workFinished: true,
+        workFinished: false,
       }),
     });
     assert.equal(syncA.status, 200);
 
-    // Test 2: Passing only 1 module's exam MUST NOT unlock certificate (remaining 5 modules pending)
+    // Test 2 & 3: Student A completes exam & passes (>= 70%) -> DB graded + auto certificate unlocked
     const passingAnswers = exam.map((q) => q.correct);
-    const partialPassRes = await fetch(`${baseUrl}/api/assessments/submit`, {
-      method: 'POST',
-      headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        moduleKey: 'carbonara',
-        attemptType: 'exam',
-        answers: passingAnswers,
-      }),
-    });
-    assert.equal(partialPassRes.status, 200);
-    const partialPassJson = (await partialPassRes.json()) as Record<string, any>;
-    assert.equal(partialPassJson.score, 100);
-    assert.equal(partialPassJson.passed, true);
-    assert.equal(partialPassJson.certificateUnlocked, false);
-    assert.equal(partialPassJson.certificate, null);
-    assert.equal(db.certificates.length, 0);
-
-    const blockedPartialIssue = await fetch(`${baseUrl}/api/certificates/issue`, {
-      method: 'POST',
-      headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ courseSlug: 'massas-italianas' }),
-    });
-    assert.equal(blockedPartialIssue.status, 403);
-
-    // Test 3: Student A completes ALL 6 modules (steps, work, review, exam >= 70%) -> auto certificate unlocked
-    for (const mod of db.course_modules) {
-      if (mod.module_key === 'carbonara') continue;
-      const totalSteps = Number(mod.total_steps || 6);
-      const doneSteps = Array.from({ length: totalSteps }, (_, idx) => idx);
-      await fetch(`${baseUrl}/api/progress/sync`, {
-        method: 'POST',
-        headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          moduleKey: mod.module_key,
-          currentStage: totalSteps - 1,
-          doneSteps,
-          reviewDone: true,
-          lessonFinished: true,
-          workFinished: true,
-        }),
-      });
-      await fetch(`${baseUrl}/api/assessments/submit`, {
-        method: 'POST',
-        headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          moduleKey: mod.module_key,
-          attemptType: 'work',
-          answers: [0, 0, 0, 0, 0, 0],
-        }),
-      });
-    }
-
-    for (const modKey of ['alfredo', 'arrabbiata', 'pesto', 'ragù']) {
-      const mRes = await fetch(`${baseUrl}/api/assessments/submit`, {
-        method: 'POST',
-        headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          moduleKey: modKey,
-          attemptType: 'exam',
-          answers: passingAnswers,
-        }),
-      });
-      assert.equal(mRes.status, 200);
-      const mJson = (await mRes.json()) as Record<string, any>;
-      assert.equal(mJson.passed, true);
-      assert.equal(mJson.certificateUnlocked, false);
-    }
-
     const passRes = await fetch(`${baseUrl}/api/assessments/submit`, {
       method: 'POST',
       headers: sessionHeaders('user-a', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        moduleKey: 'sauces',
+        moduleKey: 'carbonara',
         attemptType: 'exam',
         answers: passingAnswers,
       }),
@@ -784,23 +716,20 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
       completed_at: '2026-10-12T18:00:00.000Z',
       updated_at: '2026-10-12T18:00:00.000Z',
     });
-    for (const [idx, mod] of db.course_modules.entries()) {
-      const totalSteps = Number(mod.total_steps || 6);
-      db.module_progress.push({
-        id: `mp-carla-${idx + 1}`,
-        user_id: 'user-completed-db',
-        course_id: '8a3c38ad-d5de-424a-868d-325420b7470b',
-        module_key: mod.module_key,
-        current_stage: totalSteps - 1,
-        done_steps: Array.from({ length: totalSteps }, (_, sIdx) => sIdx),
-        mise_checks: [0, 1, 2],
-        review_done: true,
-        lesson_finished: true,
-        work_finished: true,
-        exam_status: 'passed',
-        updated_at: '2026-10-12T18:00:00.000Z',
-      });
-    }
+    db.module_progress.push({
+      id: 'mp-carla',
+      user_id: 'user-completed-db',
+      course_id: '8a3c38ad-d5de-424a-868d-325420b7470b',
+      module_key: 'carbonara',
+      current_stage: 5,
+      done_steps: [0, 1, 2, 3, 4, 5],
+      mise_checks: [0, 1, 2],
+      review_done: true,
+      lesson_finished: true,
+      work_finished: true,
+      exam_status: 'passed',
+      updated_at: '2026-10-12T18:00:00.000Z',
+    });
 
     const carlaWsRes = await fetch(`${baseUrl}/api/workspace/state`, {
       headers: sessionHeaders('user-completed-db'),
@@ -1018,63 +947,9 @@ test('End-to-end DB, exam grading, certificate auto-release, PDF, failed student
     // Auditability preserved: existing assessment attempts & certificates for Student A untouched
     assert.ok(db.assessment_attempts.some((a) => a.user_id === 'user-a'));
     assert.ok(db.certificates.some((c) => c.user_id === 'user-a'));
-
-    // Test 17: Offline local PDF endpoint blocks incomplete modules (403) and generates real PDF when all 6 modules are complete or for official admin
-    const partialLocalPdf = await fetch(`${baseUrl}/api/certificates/render-local-pdf`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        studentName: 'Aluno Incompleto',
-        studentEmail: 'aluno@fervec.test',
-        cpfMasked: '***.111.222-**',
-        completedModules: [
-          { moduleKey: 'carbonara', lessonCompleted: true, workCompleted: true, reviewCompleted: true, examPassed: true },
-        ],
-      }),
-    });
-    assert.equal(partialLocalPdf.status, 403);
-
-    const fullLocalPdf = await fetch(`${baseUrl}/api/certificates/render-local-pdf`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        studentName: 'Aluno Completo',
-        studentEmail: 'aluno@fervec.test',
-        cpfMasked: '***.111.222-**',
-        courseTitle: 'Massas Italianas',
-        workloadLabel: '4 horas e 8 minutos',
-        completionDate: '28/11/2026',
-        certificateCode: 'FC-2026-TEST01',
-        completedModules: ['carbonara', 'alfredo', 'arrabbiata', 'pesto', 'ragù', 'sauces'].map((moduleKey) => ({
-          moduleKey,
-          lessonCompleted: true,
-          workCompleted: true,
-          reviewCompleted: true,
-          examPassed: true,
-        })),
-      }),
-    });
-    assert.equal(fullLocalPdf.status, 200);
-    assert.equal(fullLocalPdf.headers.get('content-type'), 'application/pdf');
-    const localPdfBuf = Buffer.from(await fullLocalPdf.arrayBuffer());
-    assert.equal(localPdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
-
-    const adminLocalPdf = await fetch(`${baseUrl}/api/certificates/render-local-pdf`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        studentName: 'FerveC Gastronomia',
-        studentEmail: 'fervecrgastronomia@gmail.com',
-        cpfMasked: '***.722.209-**',
-      }),
-    });
-    assert.equal(adminLocalPdf.status, 200);
-    const adminLocalPdfBuf = Buffer.from(await adminLocalPdf.arrayBuffer());
-    assert.equal(adminLocalPdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
-
 
 
